@@ -1,0 +1,18 @@
+[package]
+name = "stacks-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stacks"
+path = "src/main.rs"
+
+[dependencies]
+stacks-core = { path = "../stacks-core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
