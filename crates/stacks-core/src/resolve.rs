@@ -52,7 +52,25 @@ impl Http {
 
     /// GET returning (final_url, content-type, body). Errors on non-2xx.
     pub fn fetch(&self, url: &str, accept: Option<&str>) -> Result<(String, String, Vec<u8>)> {
-        let resp = self.get(url, accept)?;
+        // Rate limits (arXiv's API returns 429 under load) are retried with backoff,
+        // honouring a short Retry-After.
+        let mut attempt = 0;
+        let resp = loop {
+            let resp = self.get(url, accept)?;
+            let code = resp.status().as_u16();
+            if !(code == 429 || code == 503) || attempt >= 2 {
+                break resp;
+            }
+            attempt += 1;
+            let wait = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(3 * attempt)
+                .min(30);
+            std::thread::sleep(Duration::from_secs(wait));
+        };
         let status = resp.status();
         let final_url = resp.url().to_string();
         let ctype = resp
@@ -260,9 +278,43 @@ pub struct ArxivEntry {
 
 pub fn arxiv_lookup(http: &Http, id: &str) -> Result<ArxivEntry> {
     let url = format!("https://export.arxiv.org/api/query?id_list={id}&max_results=1");
-    let (_, _, body) = http.fetch(&url, Some("application/atom+xml"))?;
-    let text = String::from_utf8_lossy(&body);
-    parse_arxiv_atom(&text).ok_or_else(|| Error::not_found(format!("arXiv {id} not found")))
+    match http.fetch(&url, Some("application/atom+xml")) {
+        Ok((_, _, body)) => {
+            let text = String::from_utf8_lossy(&body);
+            parse_arxiv_atom(&text).ok_or_else(|| Error::not_found(format!("arXiv {id} not found")))
+        }
+        // The export API is aggressively rate limited; the abstract page carries the same
+        // core metadata as citation_* tags.
+        Err(e) if e.code == crate::error::Code::Network && http.enabled => {
+            arxiv_abs_lookup(http, id).map_err(|e2| {
+                Error::network(format!(
+                    "{}; abstract page fallback: {}",
+                    e.message, e2.message
+                ))
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn arxiv_abs_lookup(http: &Http, id: &str) -> Result<ArxivEntry> {
+    let url = format!("https://arxiv.org/abs/{id}");
+    let (final_url, _, body) = http.fetch(&url, Some("text/html"))?;
+    let pm = parse_page_meta(&String::from_utf8_lossy(&body), &final_url);
+    let title = pm.title.ok_or_else(|| {
+        Error::not_found(format!("arXiv {id}: no citation_title on abstract page"))
+    })?;
+    Ok(ArxivEntry {
+        id: pm.arxiv.unwrap_or_else(|| id.to_string()),
+        version: None,
+        title,
+        summary: pm.abstract_.unwrap_or_default(),
+        authors: pm.authors,
+        published: pm.date.map(|d| d.replace('/', "-")),
+        doi: pm.doi.filter(|d| !d.starts_with("10.48550/")),
+        journal_ref: None,
+        category: None,
+    })
 }
 
 pub fn parse_arxiv_atom(xml: &str) -> Option<ArxivEntry> {
@@ -529,17 +581,26 @@ pub fn plausible_info_title(t: &str) -> bool {
 pub fn resolve_pdf(http: &Http, cfg: &Config, path: &Path) -> Result<Resolved> {
     let text = pdf_text(cfg, path);
     let mut notes = Vec::new();
+    let mut unresolved_arxiv: Option<String> = None;
     if let Some(t) = &text {
         let (doi, _) = ident::sniff(&t.first_page);
         let (doi2, arxiv) = ident::sniff(&t.first_pages);
         if let Some(ax) = arxiv {
-            if let Ok(mut r) = resolve_arxiv(http, cfg, &ax, None) {
-                if title_in_text(&r.meta.title, &t.first_pages) {
-                    r.pdf_urls.clear();
-                    r.notes.push(format!("arXiv id found in PDF: {ax}"));
-                    return Ok(r);
+            match resolve_arxiv(http, cfg, &ax, None) {
+                Ok(mut r) => {
+                    if title_in_text(&r.meta.title, &t.first_pages) {
+                        r.pdf_urls.clear();
+                        r.notes.push(format!("arXiv id found in PDF: {ax}"));
+                        return Ok(r);
+                    }
+                    notes.push(format!("arXiv id {ax} in PDF did not match its title"));
                 }
-                notes.push(format!("arXiv id {ax} in PDF did not match its title"));
+                Err(e) => {
+                    notes.push(format!(
+                        "arXiv id {ax} found in PDF, but lookup failed: {e}"
+                    ));
+                    unresolved_arxiv = Some(ax);
+                }
             }
         }
         for d in [doi, doi2].into_iter().flatten() {
@@ -606,6 +667,8 @@ pub fn resolve_pdf(http: &Http, cfg: &Config, path: &Path) -> Result<Resolved> {
     let mut r = Resolved {
         needs_review: true,
         notes,
+        // Keep an unconfirmed arXiv id so dedup works and the user can fix metadata later.
+        arxiv: unresolved_arxiv,
         ..Default::default()
     };
     r.meta.csl_type = "article".into();
@@ -634,8 +697,13 @@ pub fn resolve_pdf(http: &Http, cfg: &Config, path: &Path) -> Result<Resolved> {
             .collect();
     }
     r.meta.issued = year.map(|y| CslDate::from_ymd(vec![y]));
+    let why = if r.arxiv.is_some() {
+        "arXiv metadata unavailable"
+    } else {
+        "no identifier found"
+    };
     r.notes
-        .push("no identifier found; metadata guessed (needs_review = true)".into());
+        .push(format!("{why}; metadata guessed (needs_review = true)"));
     Ok(r)
 }
 
