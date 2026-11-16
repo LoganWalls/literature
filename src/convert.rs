@@ -1,0 +1,529 @@
+//! Converting an item to `content.md`: run an external converter, then post-process its
+//! markdown (local images, title, frontmatter) and install it in the item folder.
+//!
+//! Converter contract: `<command...> <input-file> <out-dir>` writes `<out-dir>/content.md`
+//! (plus any images it references) and exits 0.
+
+use crate::error::Result;
+use crate::library::{Library, CONTENT};
+use crate::meta::{Conversion, Kind, Meta, Role, Status};
+use crate::remote::Http;
+use crate::util::{atomic_write, command_path, first_line, now, safe_file_name, sha256, tail};
+use regex::Captures;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// One way to produce content.md.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// "arxiv-html", "html" or "pdf".
+    pub converter: &'static str,
+    /// Item-relative input file.
+    pub input: String,
+    /// Base for relative image links.
+    pub base_url: Option<String>,
+}
+
+/// Conversion candidates, best first: structured sources (arXiv HTML), then the primary.
+pub fn plans(meta: &Meta) -> Vec<Plan> {
+    let sources = meta
+        .stacks
+        .files
+        .iter()
+        .filter(|f| f.role == Role::Source && f.path.ends_with(".html"));
+    let mut plans: Vec<Plan> = sources
+        .map(|f| Plan {
+            converter: if f.label.as_deref() == Some("arxiv-html") {
+                "arxiv-html"
+            } else {
+                "html"
+            },
+            input: f.path.clone(),
+            base_url: f.source.clone(),
+        })
+        .collect();
+    if let Some(f) = meta.primary() {
+        plans.push(Plan {
+            converter: if f.path.ends_with(".pdf") {
+                "pdf"
+            } else {
+                "html"
+            },
+            input: f.path.clone(),
+            base_url: f.source.clone().filter(|s| crate::util::is_http(s)),
+        });
+    }
+    plans
+}
+
+/// Convert an item, trying each plan in order. Returns the resulting conversion record
+/// (`done` or `failed`); the caller stores it.
+pub fn convert_item(lib: &Library, key: &str) -> Result<Conversion> {
+    let meta = lib.load(key)?;
+    let mut errors = Vec::new();
+    for plan in plans(&meta) {
+        log(&format!(
+            "{key}: converting {} with {}",
+            plan.input, plan.converter
+        ));
+        match run_plan(lib, &meta, &plan) {
+            Ok(()) => return Ok(done(plan.converter, plan.input)),
+            Err(e) => {
+                log(&format!(
+                    "{key}: {} failed: {}",
+                    plan.converter,
+                    first_line(&e.message)
+                ));
+                errors.push(format!("{}: {}", plan.converter, e.message));
+            }
+        }
+    }
+    // Web pages whose body can't be extracted (JS shells): keep what the page metadata
+    // says, which for social posts is usually the whole text.
+    let fallback = meta.abstract_.as_deref().filter(|t| !t.trim().is_empty());
+    if let (true, Some(text)) = (meta.stacks.kind != Kind::Paper, fallback) {
+        log(&format!("{key}: falling back to page metadata"));
+        let from = meta.primary().map(|f| f.path.clone()).unwrap_or_default();
+        let content = format!(
+            "{}# {}\n\n{text}\n\n> Extracted from page metadata only; the page body could not be converted. \
+             Save the page from a browser and `stacks attach {key} <file> --primary` for the full content.\n",
+            frontmatter(&meta, "page-meta", &from),
+            meta.title,
+        );
+        atomic_write(&lib.path(key, CONTENT), content.as_bytes())?;
+        return Ok(done("page-meta", from));
+    }
+    if errors.is_empty() {
+        errors.push("nothing to convert (no original or source file)".into());
+    }
+    Ok(Conversion {
+        status: Status::Failed,
+        at: Some(now()),
+        error: Some(tail(&errors.join("\n---\n"), 2000)),
+        ..Conversion::default()
+    })
+}
+
+pub fn log(msg: &str) {
+    eprintln!("[{}] {msg}", now());
+}
+
+fn done(converter: &str, from: String) -> Conversion {
+    Conversion {
+        status: Status::Done,
+        converter: Some(converter.into()),
+        from: Some(from),
+        at: Some(now()),
+        error: None,
+    }
+}
+
+fn run_plan(lib: &Library, meta: &Meta, plan: &Plan) -> Result<()> {
+    let item = lib.dir(&meta.key);
+    let input = item.join(&plan.input);
+    if !input.is_file() {
+        return Err(err!(Converter, "input {} is missing", plan.input));
+    }
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let work = lib.state("tmp").join(format!("conv-{}-{nanos}", meta.key));
+    let result = (|| {
+        let (out, images) = (work.join("out"), work.join("images"));
+        std::fs::create_dir_all(&out)?;
+        std::fs::create_dir_all(&images)?;
+        let input = if plan.converter == "arxiv-html" {
+            let cleaned = work.join("input.html");
+            std::fs::write(
+                &cleaned,
+                clean_arxiv_html(&std::fs::read_to_string(&input)?),
+            )?;
+            cleaned
+        } else {
+            input
+        };
+        let log = lib
+            .state("logs")
+            .join(format!("{}.{}.log", meta.key, plan.converter));
+        run_converter(lib, plan, &input, &out, &log)?;
+
+        let raw = std::fs::read_to_string(out.join(CONTENT)).map_err(|_| {
+            err!(
+                Converter,
+                "converter wrote no {CONTENT}; see {}",
+                log.display()
+            )
+        })?;
+        if raw.trim().is_empty() {
+            return Err(err!(Converter, "converter produced empty markdown"));
+        }
+        let http = Http::new(&lib.config)?;
+        let (body, stored) = localize_images(&raw, &out, &images, plan.base_url.as_deref(), &http);
+        let body = body[crate::outline::body_start(&body)..].trim_start();
+        // Some extractors drop the document title; restore it so the outline has a root.
+        let has_title = body.lines().any(|l| l.starts_with("# ")) || meta.title.is_empty();
+        let title = if has_title {
+            String::new()
+        } else {
+            format!("# {}\n\n", meta.title)
+        };
+        let content = format!(
+            "{}{title}{body}",
+            frontmatter(meta, plan.converter, &plan.input)
+        );
+
+        let installed = item.join("images");
+        if installed.exists() {
+            std::fs::remove_dir_all(&installed)?;
+        }
+        if stored > 0 {
+            std::fs::rename(&images, &installed)?;
+        }
+        if !item.join(crate::library::META).is_file() {
+            return Err(err!(NotFound, "{} was removed during conversion", meta.key));
+        }
+        atomic_write(&item.join(CONTENT), content.as_bytes())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn run_converter(lib: &Library, plan: &Plan, input: &Path, out: &Path, log: &Path) -> Result<()> {
+    let c = &lib.config.converters;
+    let cmd = if plan.converter == "pdf" {
+        &c.pdf
+    } else {
+        &c.html
+    };
+    let Some((program, args)) = cmd.split_first() else {
+        return Err(err!(
+            Converter,
+            "no {} converter configured in stacks.toml",
+            plan.converter
+        ));
+    };
+    let log_file = std::fs::File::create(log)?;
+    let mut command = Command::new(command_path(&lib.root, program));
+    command
+        .args(args)
+        .arg(input)
+        .arg(out)
+        .current_dir(&lib.root)
+        .env("STACKS_LIBRARY", &lib.root)
+        .env("STACKS_CONVERTER", plan.converter)
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file);
+    if let Some(b) = &plan.base_url {
+        command.env("STACKS_SOURCE_URL", b);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| err!(Converter, "can't run {program}: {e}"))?;
+    let timeout = Duration::from_secs(c.timeout_secs.max(1));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err!(
+                Converter,
+                "timed out after {}s; log: {}",
+                timeout.as_secs(),
+                log.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    if !status.success() {
+        let output = std::fs::read_to_string(log).unwrap_or_default();
+        let detail = tail(output.trim(), 1500);
+        return Err(err!(
+            Converter,
+            "{program} exited with {status}; log: {}\n{detail}",
+            log.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Make LaTeXML (arXiv) HTML friendlier to generic HTML→markdown extractors: figures embedded
+/// as `<object>` become `<img>`, math in headings becomes `$tex$`, links in headings are
+/// unwrapped (extractors drop them with their text), the abstract heading becomes an h2.
+pub fn clean_arxiv_html(html: &str) -> String {
+    let attr = |tag: &str, name: &str| {
+        let re = regex::Regex::new(&format!(r#"\b{name}\s*=\s*"([^"]*)""#)).unwrap();
+        re.captures(tag).map(|c| c[1].to_string())
+    };
+    let html = re!(r"(?s)<object\b([^>]*)>(.*?)</object>").replace_all(html, |c: &Captures| {
+        let image = attr(&c[1], "type").is_some_and(|t| t.starts_with("image/"))
+            || c[1].contains("ltx_graphics");
+        match (image, attr(&c[1], "data")) {
+            (true, Some(src)) => format!(r#"<img src="{src}" alt="">"#),
+            _ => c[0].to_string(),
+        }
+    });
+    let math = re!(r#"(?s)<math\b[^>]*?\balttext="([^"]*)"[^>]*>.*?</math>"#);
+    let html = re!(r"(?s)<h([1-6])\b([^>]*)>(.*?)</h[1-6]>").replace_all(&html, |c: &Captures| {
+        let inner = math.replace_all(&c[3], "$$${1}$$");
+        let inner = re!(r"</?a\b[^>]*>").replace_all(&inner, "");
+        let level = if c[2].contains("ltx_title_abstract") {
+            "2"
+        } else {
+            &c[1]
+        };
+        format!("<h{level}{}>{inner}</h{level}>", &c[2])
+    });
+    html.into_owned()
+}
+
+/// TOML frontmatter, so content.md is self-describing when read on its own.
+fn frontmatter(meta: &Meta, converter: &str, source: &str) -> String {
+    let mut t = toml::Table::new();
+    t.insert("key".into(), meta.key.clone().into());
+    t.insert("title".into(), meta.title.clone().into());
+    let authors: Vec<toml::Value> = meta.author.iter().map(|a| a.display().into()).collect();
+    if !authors.is_empty() {
+        t.insert("authors".into(), authors.into());
+    }
+    if let Some(y) = meta.year() {
+        t.insert("year".into(), y.into());
+    }
+    for (k, v) in [("doi", &meta.doi), ("url", &meta.url)] {
+        if let Some(v) = v {
+            t.insert(k.into(), v.clone().into());
+        }
+    }
+    t.insert("source".into(), source.into());
+    t.insert("converter".into(), converter.into());
+    t.insert("converted".into(), now().into());
+    format!("+++\n{t}+++\n\n")
+}
+
+/// Copy or download every image the markdown references into `images_dir` and point the
+/// links at `images/<name>`. Returns the rewritten markdown and the number of images stored.
+pub fn localize_images(
+    md: &str,
+    out_dir: &Path,
+    images_dir: &Path,
+    base_url: Option<&str>,
+    http: &Http,
+) -> (String, usize) {
+    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut used = HashSet::new();
+    let mut store = |target: &str| -> Option<String> {
+        names
+            .entry(target.into())
+            .or_insert_with(|| store_image(target, out_dir, images_dir, base_url, http, &mut used))
+            .clone()
+    };
+    let md = re!(r#"!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(\s+"[^"]*")?\s*\)"#).replace_all(
+        md,
+        |c: &Captures| match store(&c[2]) {
+            Some(name) => format!(
+                "![{}](images/{name}{})",
+                &c[1],
+                c.get(3).map_or("", |m| m.as_str())
+            ),
+            None => c[0].to_string(),
+        },
+    );
+    let md =
+        re!(r#"(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])"#).replace_all(&md, |c: &Captures| {
+            match store(&c[2]) {
+                Some(name) => format!("{}images/{name}{}", &c[1], &c[3]),
+                None => c[0].to_string(),
+            }
+        });
+    // Inline images the patterns above missed (e.g. alt text containing brackets).
+    let md = re!(r"data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=.+-]+)*,[A-Za-z0-9+/=%._~-]+")
+        .replace_all(&md, |c: &Captures| {
+            store(&c[0]).map_or(c[0].to_string(), |n| format!("images/{n}"))
+        })
+        .into_owned();
+    let stored = names.values().flatten().count();
+    (md, stored)
+}
+
+fn store_image(
+    target: &str,
+    out_dir: &Path,
+    images_dir: &Path,
+    base_url: Option<&str>,
+    http: &Http,
+    used: &mut HashSet<String>,
+) -> Option<String> {
+    let mut unique = |name: String| {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.clone(), String::new()),
+        };
+        let name = (1..)
+            .map(|n| {
+                if n == 1 {
+                    name.clone()
+                } else {
+                    format!("{stem}-{n}{ext}")
+                }
+            })
+            .find(|n| !used.contains(n))
+            .unwrap();
+        used.insert(name.clone());
+        name
+    };
+    let (name, bytes) = if target.starts_with("data:") {
+        // Snapshots inline images as data: URIs; store them as files to keep content.md small.
+        let (mime, bytes) = decode_data_uri(target)?;
+        let ext = match mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/svg+xml" => "svg",
+            m => m.strip_prefix("image/")?,
+        };
+        (
+            format!("inline-{}.{}", &sha256(&bytes)[..12], safe_file_name(ext)),
+            bytes,
+        )
+    } else if let Some(local) = local_file(out_dir, target) {
+        (url_file_name(target), std::fs::read(local).ok()?)
+    } else {
+        let url = match target.strip_prefix("//") {
+            Some(rest) => format!("https://{rest}"),
+            None if crate::util::is_http(target) => target.into(),
+            None => reqwest::Url::parse(base_url?)
+                .ok()?
+                .join(target)
+                .ok()?
+                .into(),
+        };
+        let r = http.get(&url, "image/*").ok()?;
+        if !r.content_type.starts_with("image/") && !looks_like_image(&r.body) {
+            return None;
+        }
+        let mut name = url_file_name(&url);
+        if !name.contains('.') {
+            let ext = r
+                .content_type
+                .strip_prefix("image/")
+                .and_then(|e| e.split(['+', ';']).next());
+            name = format!("{name}.{}", safe_file_name(ext.unwrap_or("img")));
+        }
+        (name, r.body)
+    };
+    let name = unique(name);
+    std::fs::write(images_dir.join(&name), bytes).ok()?;
+    Some(name)
+}
+
+/// A converter-written file referenced by a relative link (never outside `out_dir`).
+fn local_file(out_dir: &Path, target: &str) -> Option<std::path::PathBuf> {
+    if target.contains("://") || target.starts_with("//") || target.split('/').any(|p| p == "..") {
+        return None;
+    }
+    [target, &target.replace("%20", " ")]
+        .into_iter()
+        .map(|t| out_dir.join(t.trim_start_matches("./")))
+        .find(|p| p.starts_with(out_dir) && p.is_file())
+}
+
+fn url_file_name(s: &str) -> String {
+    let path = s.split(['?', '#']).next().unwrap_or(s);
+    safe_file_name(path.rsplit('/').next().unwrap_or("image"))
+}
+
+/// Decode `data:<mime>[;base64],<data>` into (mime, bytes).
+fn decode_data_uri(s: &str) -> Option<(String, Vec<u8>)> {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use base64::Engine;
+    let (head, data) = s.strip_prefix("data:")?.split_once(',')?;
+    let mime = head.split(';').next()?.trim().to_lowercase();
+    let bytes = if head.split(';').any(|p| p.trim() == "base64") {
+        let clean: String = data
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '=')
+            .collect();
+        STANDARD_NO_PAD.decode(clean).ok()?
+    } else {
+        percent_decode(data)
+    };
+    (!bytes.is_empty()).then_some((mime, bytes))
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if let (b'%', Some(Some(h)), Some(Some(l))) = (
+            b[i],
+            b.get(i + 1).map(|c| hex(*c)),
+            b.get(i + 2).map(|c| hex(*c)),
+        ) {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn looks_like_image(b: &[u8]) -> bool {
+    [
+        &b"\x89PNG"[..],
+        b"\xff\xd8",
+        b"GIF8",
+        b"RIFF",
+        b"<svg",
+        b"<?xml",
+    ]
+    .iter()
+    .any(|m| b.starts_with(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline() -> Http {
+        let mut cfg = crate::config::Config::default();
+        cfg.network.enabled = false;
+        Http::new(&cfg).unwrap()
+    }
+
+    #[test]
+    fn localizes_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, imgs) = (dir.path().join("out"), dir.path().join("images"));
+        std::fs::create_dir_all(out.join("images")).unwrap();
+        std::fs::create_dir_all(&imgs).unwrap();
+        std::fs::write(out.join("images/a.jpg"), b"\xff\xd8xx").unwrap();
+        std::fs::write(dir.path().join("secret.png"), b"x").unwrap();
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let md = format!("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](images/a.jpg) ![d]({png})");
+        let (md, n) = localize_images(&md, &out, &imgs, None, &offline());
+        assert_eq!(n, 2, "{md}");
+        assert!(md.starts_with("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](images/a.jpg) ![d](images/inline-"), "{md}");
+        assert!(imgs.join("a.jpg").is_file());
+    }
+
+    #[test]
+    fn cleans_arxiv_html() {
+        let html = r##"<h2 class="ltx_title"><a href="#s1">1</a> Intro <math alttext="x^2"><mi>x</mi></math></h2>
+<h6 class="ltx_title ltx_title_abstract">Abstract</h6><object type="image/svg+xml" data="x/fig.svg"></object>"##;
+        let out = clean_arxiv_html(html);
+        assert!(
+            out.contains(r#"<h2 class="ltx_title">1 Intro $x^2$</h2>"#),
+            "{out}"
+        );
+        assert!(
+            out.contains("<h2 class=\"ltx_title ltx_title_abstract\">Abstract</h2>"),
+            "{out}"
+        );
+        assert!(out.contains(r#"<img src="x/fig.svg" alt="">"#), "{out}");
+    }
+}

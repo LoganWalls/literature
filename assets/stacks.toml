@@ -9,22 +9,17 @@ format = "{author}{year}{title}"
 # and must write <out-dir>/content.md (+ any images it references).
 # Relative paths containing "/" are resolved against the library root.
 pdf = ["converters/mineru.sh"]
+# Web pages and arXiv's HTML rendering (which stacks cleans up first).
 html = ["converters/defuddle.sh"]
-arxiv-html = ["converters/defuddle.sh"]
 timeout_secs = 3600
 
 [network]
 enabled = true
 timeout_secs = 60
-semantic_scholar = true
-# Prefer arXiv's HTML rendering over PDF conversion when it exists.
-arxiv_html = true
 # Unpaywall needs a contact email. Leave commented out to disable it.
 # unpaywall_email = "you@example.org"
 
 [tools]
-pdftotext = "pdftotext"
-pdfinfo = "pdfinfo"
 # Single-file HTML snapshots of web pages (https://github.com/Y2Z/monolith).
 # Set to "" to store the fetched HTML as-is.
 monolith = "monolith"

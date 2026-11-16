@@ -8,15 +8,15 @@ A local, single-user literature manager. Primarily academic papers, plus small a
 |---|---|
 | Language | Rust core (single `stacks` binary). Document conversion via **external commands** (MinerU for PDF, Defuddle for HTML), so heavy Python/Node deps stay out of the core. |
 | Source of truth | **Folders on disk.** One folder per item. SQLite is a rebuildable index/cache. |
-| Agent interface | **CLI first** (`--json` everywhere). MCP server later as a thin wrapper over the core library. |
+| Agent interface | **CLI first**, JSON output (text for `read`/`note`/`path`/`export`/`guide`). MCP server / web UI later as thin wrappers over the library crate. |
 | Network | Fetch freely (Crossref, arXiv, Semantic Scholar, DOI resolution, page downloads). All processing local. |
 | Converted text | Prefer structured sources (arXiv HTML) over PDF OCR; fall back to PDF converter. |
 | IDs | **Citekeys** (`vaswani2017attention`) = folder names. Renameable via command. |
-| Metadata | One `meta.toml` per item: CSL-JSON field names + a `[stacks]` table for app fields. BibTeX/CSL-JSON are exports. |
+| Metadata | One `meta.toml` per item: CSL-JSON field names + a `[stacks]` table for app fields. One `DOI` (the published one when known). BibTeX/CSL-JSON are exports. |
 | Tags | Hierarchical strings with `/` namespaces (`status/to-read`, `project/thesis/ch2`). Prefix match = nested collections. Reading status is a convention, not a special field. |
 | Notes | One free-form `notes.md` per item. |
 | Duplicates | Detect on add (DOI, arXiv ID, normalized title+year) and merge: new file becomes an additional version of the existing item. |
-| Processing | `add` is fast; conversion runs in a background job queue (SQLite) processed by a worker. |
+| Processing | `add` is fast; conversion runs in a background worker. The queue is the items whose `[stacks.conversion] status` is `pending`; there is no separate jobs table. |
 | Web capture | Single-file HTML snapshot (`monolith`) for public pages; ingest of user-saved HTML for login-walled pages. Later: fork of Obsidian Web Clipper posting to `stacks serve`. |
 | Search | SQLite FTS5 in v1. Schema leaves room for local embeddings (sqlite-vec) later. |
 | Reading | `show` gives metadata + heading outline with token counts; `read` returns whole doc or chosen sections. |
@@ -31,7 +31,9 @@ A local, single-user literature manager. Primarily academic papers, plus small a
   stacks.toml                     # library config: converters, network settings, citekey format
   .gitignore                      # ignores .stacks/
   .stacks/
-    index.sqlite                  # items, tags, files, FTS, jobs — rebuildable via `stacks reindex`
+    index.sqlite                  # items, identifiers, tags, FTS — rebuildable via `stacks reindex`
+    worker.lock                   # held by the running worker
+    logs/                         # worker.log, <key>.<converter>.log
     trash/                        # removed items land here
     tmp/                          # conversion work dirs
   items/
@@ -53,7 +55,8 @@ Rules:
 ## `meta.toml`
 
 ```toml
-# CSL-JSON field names
+# CSL-JSON field names. Typed in code: type, title, author, editor, issued, container-title,
+# DOI, URL, abstract. Any other CSL field (volume, page, publisher, accessed, ...) is kept as-is.
 type = "article-journal"         # CSL type: article-journal, paper-conference, report, post-weblog, post, webpage, ...
 title = "Attention Is All You Need"
 author = [
@@ -62,33 +65,29 @@ author = [
 ]
 issued = { date-parts = [[2017, 6, 12]] }
 container-title = "Advances in Neural Information Processing Systems"
-DOI = "10.48550/arxiv.1706.03762"
+DOI = "10.5555/..."              # the DOI to cite: the published one when known, else arXiv's
 URL = "https://arxiv.org/abs/1706.03762"
 abstract = "..."
-# any other CSL field added by hand is preserved
+volume = "30"
 
-[stacks]
-id = "vaswani2017attention"
+[stacks]                         # the citekey is the folder name; it is not stored here
 kind = "paper"                   # paper | web | post (social) | other
 tags = ["status/to-read", "project/thesis/ch2"]
 added = "2026-11-15T10:12:00Z"
 source = "https://arxiv.org/abs/1706.03762"   # what was passed to `add`
+arxiv = "1706.03762"
 needs_review = false             # true when metadata was guessed (e.g. local PDF with no identifier)
 
-[stacks.identifiers]
-arxiv = "1706.03762"
-doi = "10.5555/..."              # published DOI, when different from the arXiv DOI
-
 [stacks.conversion]
-status = "done"                  # none | pending | running | done | failed
-from = "source/arxiv.html"       # which input produced content.md
+status = "done"                  # none | pending | running | done | failed  (pending = queued)
 converter = "arxiv-html"
+from = "source/arxiv.html"       # which input produced content.md
 at = "2026-11-15T10:13:40Z"
 # error = "..."                  # last failure (tail of converter log)
 
 [[stacks.files]]
 path = "original.pdf"
-role = "primary"                 # primary | version | source | attachment
+role = "primary"                 # primary | version | source
 sha256 = "..."
 label = "arxiv"
 source = "https://arxiv.org/pdf/1706.03762v7"
@@ -112,7 +111,7 @@ Citekey: `{first author family}{year}{first significant title word}`, lowercased
 3. **Dedup.** Match DOI / arXiv ID / normalized title+year against index. On match: attach the new original as a version of the existing item (or no-op if identical sha256) and report it.
 4. **Fetch original.** arXiv PDF; DOI → open-access PDF where discoverable (publisher link, Semantic Scholar OA, Unpaywall if configured); web pages → `monolith` single-file HTML. Missing original is allowed (metadata-only item, attach later with `stacks attach`).
 5. **Fetch structured source** when available (arXiv HTML at `arxiv.org/html/<id>`) into `source/`.
-6. **Write item folder**, update index, **enqueue convert job**, ensure a worker is running. Return the citekey (`--json`: full record).
+6. **Write item folder** with conversion status `pending`, update index, ensure a worker is running. Print the result (citekey, status, notes, conversion).
 
 Flags: `--tag`, `--no-convert`, `--wait` (block until converted), `--key` (override citekey), `--file` (attach a user-saved HTML/PDF to a URL/DOI).
 
@@ -130,9 +129,8 @@ Configured in `stacks.toml` (relative paths with a `/` resolve against the libra
 
 ```toml
 [converters]
-pdf = ["converters/mineru.sh"]          # MinerU 4.x `mineru-kit parse -f zip` (local, llama.cpp engine on Apple Silicon)
-html = ["converters/defuddle.sh"]       # npx defuddle@0.19.6 parse --markdown
-arxiv-html = ["converters/defuddle.sh"] # same tool; stacks pre-processes the LaTeXML HTML first
+pdf = ["converters/mineru.sh"]    # MinerU 4.x `mineru-kit parse -f zip` (local, llama.cpp engine on Apple Silicon)
+html = ["converters/defuddle.sh"] # npx defuddle@0.19.6 parse --markdown; also used for arXiv HTML (cleaned up first)
 timeout_secs = 3600
 ```
 
@@ -142,52 +140,54 @@ arXiv HTML pre-processing (Rust, before the converter): `<object data=…svg>` f
 
 Post-processing in Rust (converter-agnostic): copy/download every referenced image into `images/` and rewrite links (relative links resolve against the source URL), restore a `# Title` heading if the extractor dropped it, prepend a small TOML (`+++`) frontmatter (citekey, title, authors, year, source) so `content.md` is self-describing when read standalone, compute outline + token counts for the index.
 
-Worker: `stacks worker` processes jobs serially (GPU-bound). `add` spawns a detached worker if none holds the lock. `stacks jobs` shows queue/failures; `stacks reconvert <key|--all|--failed>` re-enqueues. Losing the DB is safe: `reindex` re-enqueues items whose `content.md` is missing.
+Worker: `stacks worker` converts items serially (GPU-bound), oldest `pending` first; one worker at a time holds `.stacks/worker.lock`. `add`, `attach`, `reconvert` and `reindex` spawn a detached worker (`--exit-when-idle`) if none is running. A worker that finds items still `running` at startup requeues them (the previous worker crashed). A reconvert requested while an item is converting leaves it `pending`, so it is converted again. `stacks jobs` lists pending, running and failed items. Losing the DB is safe: the queue lives in `meta.toml`, and `reindex` requeues items marked `done` whose `content.md` is missing.
 
 ## Index (SQLite, `.stacks/index.sqlite`)
 
-- `items` (id, kind, type, title, year, container, doi, arxiv, url, added, conversion_status, needs_review, paths, mtimes)
-- `authors` (item_id, pos, family, given)
+A disposable cache; a schema version mismatch drops and rebuilds it.
+
+- `items` (id, kind, title, norm_title, year, authors, added, status, needs_review, stamp)
+- `ids` (item_id, scheme, value) — `doi`, `arxiv`, `url` (web items, normalized), `sha256` (stored files): dedup and key lookup
 - `tags` (item_id, tag) — prefix queries for hierarchy
-- `files` (item_id, path, role, sha256, label)
-- `sections` (item_id, ord, level, heading, start, end, tokens) — for outline/section reads
-- `fts` FTS5 over title, authors, abstract, content, notes
-- `jobs` (id, item_id, kind, status, attempts, error, timestamps)
+- `fts` FTS5 over title, authors, abstract, tags, notes, content
+
+Outlines are computed from `content.md` on demand (cheap), not stored.
 
 Freshness: every command does a cheap mtime scan of `items/*/{meta.toml,notes.md,content.md}` and reindexes changed items. `stacks reindex` rebuilds from scratch.
 
-## CLI surface (all commands support `--json`)
+## CLI surface
+
+Output is JSON, except `read`, `note`, `path`, `export` and `guide`, which print text. Errors are JSON on stderr (`{"error": {"code": ..., "message": ...}}`) with exit codes 2 invalid_input, 3 not_found, 4 conflict, 5 not_ready, 1 otherwise.
 
 ```
 stacks init [path]
-stacks add <doi|arxiv|url|file> [--tag t]... [--wait] [--no-convert] [--key k]
-stacks attach <key> <file|url> [--label l] [--primary]
-stacks search [query] [--tag t] [--kind k] [--year 2020..2024] [--limit n]
-stacks list   (alias of search with no query)
+stacks add <doi|arxiv|url|file> [--tag t]... [--wait [--timeout s]] [--no-convert] [--key k] [--file f]
+stacks attach <key> <file|url> [--label l] [--primary] [--wait]
+stacks search [query] [--tag t] [--not-tag t] [--kind k] [--year 2020..2024] [--status s] [--needs-review] [--raw] [--limit n]
+stacks list   (search with no query)
 stacks show <key>                         # metadata, tags, files, conversion status, outline w/ token counts
-stacks read <key> [--section "3.2" | --heading "Method"] [--range a..b]
-stacks path <key> [content|original|notes|dir]
+stacks read <key> [--section 3.2|#5|Heading]... [--heading text] [--range a..b] [--lines a..b] [--frontmatter]
+stacks path <key> [dir|content|original|notes|meta]
 stacks tag add|rm <key> <tag>...  /  stacks tags [--prefix p]   # list tags w/ counts
-stacks note <key> [--append "text" | --edit]      # print or modify notes.md
-stacks set <key> <field> <value>          # edit metadata fields safely
+stacks note <key> [--append text | --set text]   # '-' reads stdin
+stacks set <key> <field> <value> | --unset
 stacks rename <key> <new-key>
-stacks rm <key>                           # move to .stacks/trash
-stacks export [--tag t] [--format bibtex|csl-json] [keys...]
-stacks jobs / stacks worker / stacks reconvert
-stacks reindex / stacks doctor            # doctor: check converters, config, orphan files
+stacks rm <key>...                        # move to .stacks/trash
+stacks export [keys...] [--tag t] [--kind k] [--format bibtex|csl-json] [-o file]
+stacks jobs / stacks worker [--exit-when-idle] / stacks reconvert <keys|--all|--failed> [--wait]
+stacks reindex / stacks doctor / stacks guide
 ```
-
-Errors are structured in `--json` mode (`{"error": {"code": ..., "message": ...}}`) with non-zero exit codes.
 
 Agent docs: ship `AGENTS.md` / a Claude Code skill describing common workflows (add → wait → read outline → read sections → write notes → tag).
 
 ## Code structure
 
-Cargo workspace:
-- `crates/stacks-core` — library: config, library/item model, meta.toml (serde + toml_edit), citekeys, index (rusqlite, bundled, FTS5), resolvers (reqwest), dedup, jobs, converter runner, outline/sections.
-- `crates/stacks-cli` — `stacks` binary (clap).
-- later: `stacks-mcp`, `stacks-web` (or `stacks serve` subcommand).
-- `converters/` — adapter scripts for MinerU, Defuddle, arXiv HTML.
+One crate, `stacks` (library + binary):
+- `library` (folders, sync), `meta` (meta.toml), `index` (SQLite + FTS5), `citekey`, `ident` (DOI/arXiv/URL parsing), `outline`.
+- `remote` (HTTP, DOI/Crossref/arXiv/Semantic Scholar/Unpaywall, local PDF identification), `page` (HTML metadata, web/post classification, monolith snapshots), `ingest` (add/attach, dedup).
+- `convert` (converter runner, arXiv HTML cleanup, image localization), `worker` (queue, lock, wait).
+- `ops` (show/read/tag/note/set/rename/rm/reconvert/reindex/doctor), `export` (BibTeX, CSL-JSON), `main.rs` (clap CLI).
+- `converters/` — adapter scripts for MinerU and Defuddle.
 
 ## Milestones
 
@@ -202,7 +202,7 @@ Later: MCP server, web UI (+ clipper ingest endpoint and clipper fork), embeddin
 
 ## Implementation status (2026-11-15)
 
-M0–M5 are implemented on branch `stacks-core`.
+M0–M5 are implemented on branch `stacks-core`. 2026-11-16: simplified rewrite (single crate, JSON-only output, `meta.toml` as the conversion queue, one DOI field, merged HTML metadata parser).
 
 - Tested on 5 local PDFs (DOI sniffing ×3 verified against page text, Crossref bibliographic search ×1 preferring the original over a reprint, arXiv-id sniffing ×1) and arXiv 2610.29162 (arXiv HTML → markdown with 9 SVG figures in ~2s).
 - MinerU 4.2 on Apple Silicon: ~3s/page for a born-digital 14-page article (25 images extracted); ~5s/page for a 27-page scanned 1992 article (OCR, clean nested outline).
@@ -214,7 +214,7 @@ M0–M5 are implemented on branch `stacks-core`.
   - Dedup uses the normalized URL: https, no www/fragment/tracking params, twitter.com → x.com. Re-adding a URL reports `exists`; `attach <key> <url>` stores a fresh snapshot.
   - Post-processing extracts `data:` URI images into `images/`. When Defuddle finds no body (JS shells such as Bluesky), `content.md` falls back to the page metadata (for posts, the post text), with converter `page-meta`.
   - Tested live: a blog post (3–4 images, 23-section outline, ~6s), a Wikipedia article (16 sections) and a Bluesky post (metadata fallback).
-- Output (M5): `export` writes BibTeX (biblatex-friendly `eprint`/`urldate`, LaTeX escaping, acronym protection) or CSL-JSON for all items, keys, or `--tag`/`--kind` filters. `rename` moves the folder and updates meta, `content.md` frontmatter, the index and job records; it refuses while the item is converting. The agent guide is `skills/stacks/AGENTS.md`, also a Claude Code skill (`SKILL.md`), installed into new libraries and printed by `stacks guide`.
+- Output (M5): `export` writes BibTeX (biblatex-friendly `eprint`/`urldate`, LaTeX escaping, acronym protection) or CSL-JSON for all items, keys, or `--tag`/`--kind` filters. `rename` moves the folder and updates the `content.md` frontmatter and the index; it refuses while the item is converting. The agent guide is `skills/stacks/AGENTS.md`, also a Claude Code skill (`SKILL.md`), installed into new libraries and printed by `stacks guide`.
 
 ## Open questions / risks
 

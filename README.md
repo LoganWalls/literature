@@ -1,12 +1,12 @@
 # stacks
 
-A local, single-user literature library. Papers, web pages and social posts live in plain folders; a SQLite index makes them searchable; an agent-friendly CLI (`--json` everywhere) is the main interface. See [docs/DESIGN.md](docs/DESIGN.md).
+A local, single-user literature library. Papers, web pages and social posts live in plain folders; a SQLite index makes them searchable; an agent-friendly CLI (JSON output) is the main interface. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Setup
 
 ```bash
 nix develop                         # Rust, poppler, Node, uv, monolith; sets STACKS_MINERU_PROJECT
-cargo install --path crates/stacks-cli
+cargo install --path .
 uv sync --project tools/mineru      # optional: otherwise done on the first PDF conversion
 stacks init ~/Stacks && export STACKS_LIBRARY=~/Stacks
 stacks doctor
@@ -29,7 +29,8 @@ stacks add https://example.com/some/post -t topic/ai     # web page: monolith sn
 stacks add https://x.com/user/status/1 --file saved.html # login-walled page saved from the browser
 stacks export -t project/thesis -o refs.bib              # or --format csl-json
 stacks rename clark2026why clark2026ai
-stacks jobs / stacks reconvert --failed / stacks reindex
+stacks jobs                                 # pending/running/failed conversions
+stacks reconvert --failed / stacks reindex
 ```
 
 Each item: `items/<citekey>/{meta.toml, original.pdf|original.html, source/, content.md, images/, notes.md, versions/}`.

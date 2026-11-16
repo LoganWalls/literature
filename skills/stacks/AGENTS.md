@@ -1,8 +1,9 @@
 # Using the stacks library (guide for agents)
 
 `stacks` is a local literature library: papers, web pages and social posts, each stored as a folder
-under `items/<citekey>/`. The CLI is the interface. Pass `--json` to any command to get
-machine-readable output. Errors come back as `{"error": {"code", "message"}}` with a non-zero exit code:
+under `items/<citekey>/`. The CLI is the interface. Commands print JSON on stdout, except `read`,
+`note`, `path`, `export` and `guide`, which print plain text. Errors are printed to stderr as
+`{"error": {"code", "message"}}`, with a non-zero exit code:
 
 | exit code | error code |
 |---|---|
@@ -35,9 +36,10 @@ stacks tag add <key> status/read
   - `--heading Method`
   - `--range 3..6`
   - `--lines 1..80`
-  - `stacks read <key>` with no flags prints the whole document.
+  - `stacks read <key>` with no flags prints the whole document (`--frontmatter` adds the metadata header).
 - **Conversion is asynchronous.** `add` returns quickly and a background worker writes
-  `content.md`. Use `--wait` to block until it finishes, or check progress with `stacks jobs`.
+  `content.md`. Use `--wait` to block until it finishes, or check progress with `stacks jobs`
+  (items whose conversion is pending, running or failed).
   - `read` returns `not_ready` (exit 5) while conversion is still pending.
   - If conversion failed, `stacks show` displays the error. Retry with `stacks reconvert <key>`.
 - **Keys.** Citekeys look like `vaswani2017attention`. Most commands also accept a unique prefix,

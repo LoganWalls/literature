@@ -4,28 +4,47 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-fn stacks(lib: &Path, args: &[&str]) -> (i32, Value) {
+/// Run stacks; returns (exit code, stdout, stderr).
+fn run(lib: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_stacks"))
         .arg("--library")
         .arg(lib)
-        .arg("--json")
         .args(args)
         .output()
         .expect("run stacks");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!(
-            "bad json from {args:?}: {e}\nstdout: {stdout}\nstderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (
+        out.status.code().unwrap_or(-1),
+        text(&out.stdout),
+        text(&out.stderr),
+    )
+}
+
+/// Run a JSON command; failures parse the error object from stderr.
+fn stacks(lib: &Path, args: &[&str]) -> (i32, Value) {
+    let (code, stdout, stderr) = run(lib, args);
+    let json = if code == 0 || stdout.trim_start().starts_with('{') {
+        &stdout
+    } else {
+        &stderr
+    };
+    let v = serde_json::from_str(json).unwrap_or_else(|e| {
+        panic!("bad json from {args:?}: {e}\nstdout: {stdout}\nstderr: {stderr}")
     });
-    (out.status.code().unwrap_or(-1), v)
+    (code, v)
 }
 
 fn ok(lib: &Path, args: &[&str]) -> Value {
     let (code, v) = stacks(lib, args);
     assert_eq!(code, 0, "{args:?} failed: {v}");
     v
+}
+
+/// Run a text command (read, note, path, export).
+fn text(lib: &Path, args: &[&str]) -> String {
+    let (code, stdout, stderr) = run(lib, args);
+    assert_eq!(code, 0, "{args:?} failed: {stderr}");
+    stdout
 }
 
 const FAKE_CONVERTER: &str = r#"#!/bin/sh
@@ -98,13 +117,13 @@ fn add_convert_read_search() {
             "60",
         ],
     );
-    assert_eq!(v["result"]["status"], "added");
-    assert_eq!(v["result"]["needs_review"], true);
+    assert_eq!(v["status"], "added");
+    assert_eq!(v["needs_review"], true);
     assert_eq!(v["conversion"]["status"], "done", "{v}");
 
     // Same file again → exists.
     let v = ok(&lib, &["add", pdf.to_str().unwrap()]);
-    assert_eq!(v["result"]["status"], "exists");
+    assert_eq!(v["status"], "exists");
 
     let item = lib.join("items/smith2020widgets");
     assert!(item.join("meta.toml").is_file());
@@ -117,15 +136,20 @@ fn add_convert_read_search() {
     let outline = show["outline"].as_array().unwrap();
     assert!(outline.iter().any(|s| s["number"] == "2.1"));
 
-    let r = ok(&lib, &["read", "smith2020widgets", "--section", "2"]);
-    let text = r["text"].as_str().unwrap();
+    let r = text(&lib, &["read", "smith2020widgets", "--section", "2"]);
     assert!(
-        text.contains("2.1 Data") && text.contains("gizmo") && !text.contains("Results"),
-        "{text}"
+        r.contains("2.1 Data") && r.contains("gizmo") && !r.contains("Results"),
+        "{r}"
     );
-
-    let r = ok(&lib, &["read", "smith2020widgets", "--heading", "results"]);
-    assert!(r["text"].as_str().unwrap().contains("Widgets win"));
+    let r = text(&lib, &["read", "smith2020widgets", "--heading", "results"]);
+    assert!(r.contains("Widgets win"), "{r}");
+    let r = text(&lib, &["read", "smith2020widgets", "--range", "3..4"]);
+    assert!(
+        r.starts_with("## 1 Introduction") && r.trim_end().ends_with("## 2 Method"),
+        "{r}"
+    );
+    let r = text(&lib, &["read", "smith2020widgets"]);
+    assert!(r.starts_with("# A Study of Widgets"), "{r}");
 
     let s = ok(&lib, &["search", "zorblax"]);
     assert_eq!(s["count"], 1);
@@ -136,7 +160,7 @@ fn add_convert_read_search() {
 
     ok(&lib, &["tag", "add", "smith2020widgets", "status/read"]);
     ok(&lib, &["tag", "rm", "smith2020widgets", "status/to-read"]);
-    ok(
+    text(
         &lib,
         &[
             "note",
@@ -145,6 +169,11 @@ fn add_convert_read_search() {
             "Gizmo methodology is weak.",
         ],
     );
+    let notes = text(
+        &lib,
+        &["note", "smith2020widgets", "--append", "Second thought."],
+    );
+    assert_eq!(notes, "Gizmo methodology is weak.\n\nSecond thought.\n");
     let s = ok(&lib, &["search", "methodology"]);
     assert_eq!(s["count"], 1);
 
@@ -220,6 +249,12 @@ fn failed_conversion_is_reported() {
     );
     assert_eq!(code, 1, "{v}");
     assert_eq!(v["conversion"]["status"], "failed", "{v}");
+    assert!(
+        v["conversion"]["error"].as_str().unwrap().contains("pdf:"),
+        "{v}"
+    );
+    let jobs = ok(&lib, &["jobs"]);
+    assert_eq!(jobs["items"][0]["key"], "x2020", "{jobs}");
     let show = ok(&lib, &["show", "x2020"]);
     assert_eq!(show["conversion"]["status"], "failed");
     let (code, v) = stacks(&lib, &["read", "x2020"]);
@@ -281,8 +316,8 @@ fn web_item_rename_export() {
         &lib,
         &["add", page.to_str().unwrap(), "--wait", "--timeout", "60"],
     );
-    assert_eq!(v["result"]["status"], "added", "{v}");
-    let key = v["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["status"], "added", "{v}");
+    let key = v["key"].as_str().unwrap().to_string();
     assert_eq!(key, "lovelace2025frobnication");
     assert_eq!(v["conversion"]["status"], "done", "{v}");
 
@@ -309,7 +344,7 @@ fn web_item_rename_export() {
             "https://blog.example.com/posts/frobnication?utm_source=feed",
         ],
     );
-    assert_eq!(v["result"]["status"], "exists", "{v}");
+    assert_eq!(v["status"], "exists", "{v}");
     let s = ok(&lib, &["list", "--kind", "web"]);
     assert_eq!(s["count"], 1);
 
@@ -317,9 +352,9 @@ fn web_item_rename_export() {
     ok(&lib, &["rename", &key, "lovelace2025frob"]);
     let item = lib.join("items/lovelace2025frob");
     let content = std::fs::read_to_string(item.join("content.md")).unwrap();
-    assert!(content.contains("id = \"lovelace2025frob\""), "{content}");
+    assert!(content.contains("key = \"lovelace2025frob\""), "{content}");
     let s = ok(&lib, &["search", "frobnication"]);
-    assert_eq!(s["items"][0]["id"], "lovelace2025frob");
+    assert_eq!(s["items"][0]["key"], "lovelace2025frob");
     let (code, _) = stacks(&lib, &["show", &key]);
     assert_eq!(code, 3);
 
@@ -332,7 +367,8 @@ fn web_item_rename_export() {
         bib.contains("Lovelace, Ada") && bib.contains("urldate"),
         "{bib}"
     );
-    let csl = ok(&lib, &["export", "--format", "csl-json"]);
+    let csl: Value =
+        serde_json::from_str(&text(&lib, &["export", "--format", "csl-json"])).unwrap();
     assert_eq!(csl[0]["id"], "lovelace2025frob");
     assert_eq!(csl[0]["author"][0]["family"], "Lovelace");
 }

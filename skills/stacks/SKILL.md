@@ -5,16 +5,16 @@ description: Use the user's local literature library (the `stacks` CLI) to add p
 
 # stacks
 
-The user's literature library is managed by the `stacks` CLI. Always pass `--json` when you need to
-parse output.
+The user's literature library is managed by the `stacks` CLI. Commands print JSON (`read`, `note`,
+`path`, `export` and `guide` print text); errors are JSON on stderr with a non-zero exit code.
 
 Before working with it, read the full guide in [AGENTS.md](AGENTS.md) in this folder. `stacks guide`
 prints the same text.
 
 Core loop:
 
-1. `stacks search <terms> --json` or `stacks add <doi|arxiv|url|file> --wait --json`
-2. `stacks show <key> --json` to see the outline with per-section token counts
+1. `stacks search <terms>` or `stacks add <doi|arxiv|url|file> --wait`
+2. `stacks show <key>` to see the outline with per-section token counts
 3. `stacks read <key> --section <n>` to read only the sections you need
 4. `stacks note <key> --append "..."` to record findings, and `stacks tag add <key> status/read`
 5. `stacks export --tag <t> -o refs.bib` for citations
