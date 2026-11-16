@@ -6,7 +6,7 @@ use crate::ident;
 use crate::ingest::validate_tag;
 use crate::library::{Library, CONTENT, META, NOTES};
 use crate::meta::{Conversion, Date, FileEntry, Kind, Meta, Name, Status};
-use crate::outline::{self, body_start, Section};
+use crate::outline::{self, body_start, Figure, Section};
 use crate::util::{atomic_write, which};
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -21,6 +21,8 @@ pub struct ItemView {
     pub kind: Kind,
     pub tags: Vec<String>,
     pub needs_review: bool,
+    /// The chosen cover figure (`stacks set <key> cover <path>`), if any.
+    pub cover: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arxiv: Option<String>,
     /// All CSL fields.
@@ -30,6 +32,8 @@ pub struct ItemView {
     pub content_tokens: Option<usize>,
     pub notes_tokens: Option<usize>,
     pub outline: Vec<Section>,
+    /// Images in content.md with their captions: the candidates for `cover`.
+    pub figures: Vec<Figure>,
     pub dir: PathBuf,
 }
 
@@ -44,6 +48,7 @@ pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
         kind: m.stacks.kind,
         tags: m.stacks.tags.clone(),
         needs_review: m.stacks.needs_review,
+        cover: m.stacks.cover.clone(),
         arxiv: m.stacks.arxiv.clone(),
         csl: m.to_csl_json(),
         files: m.stacks.files.clone(),
@@ -53,6 +58,7 @@ pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
             .map(|c| outline::tokens(&c[body_start(c)..])),
         notes_tokens: lib.read(key, NOTES).as_deref().map(outline::tokens),
         outline: content.as_deref().map(outline::outline).unwrap_or_default(),
+        figures: content.as_deref().map(outline::figures).unwrap_or_default(),
         dir: lib.dir(key),
     })
 }
@@ -194,7 +200,7 @@ pub fn notes_set(lib: &Library, key: &str, text: &str) -> Result<()> {
 }
 
 /// Set (`Some`) or remove (`None`) a metadata field: a CSL field by name (title, author,
-/// issued, DOI, ...), or kind / needs_review / arxiv.
+/// issued, DOI, ...), or kind / needs_review / arxiv / cover.
 pub fn set_field(lib: &Library, key: &str, field: &str, value: Option<&str>) -> Result<Meta> {
     let mut m = lib.load(key)?;
     let names = |v: &str| {
@@ -258,6 +264,20 @@ pub fn set_field(lib: &Library, key: &str, field: &str, value: Option<&str>) -> 
                     .ok_or_else(|| err!(InvalidInput, "'{v}' is not an arXiv id"))
             };
             m.stacks.arxiv = v.map(parse).transpose()?;
+        }
+        ("cover", v) => {
+            if let Some(p) = v {
+                let inside = Path::new(p)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+                if !inside || !lib.path(key, p).is_file() {
+                    return Err(err!(
+                        NotFound,
+                        "no file '{p}' in {key}; `stacks show {key}` lists the figures"
+                    ));
+                }
+            }
+            m.stacks.cover = v.map(Into::into);
         }
         ("container-title", v) => m.container_title = v.map(Into::into),
         ("URL", v) => m.url = v.map(Into::into),

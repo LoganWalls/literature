@@ -31,6 +31,7 @@ pub mod outline;
 pub mod page;
 pub mod remote;
 pub mod util;
+pub mod web;
 pub mod worker;
 
 pub use error::{Code, Error, Result};

@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stacks mock A: Gallery</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#E6EAF0; --ink:#12172B; --soft:#5C6480; --line:#C9D0DC; --plate:#FFFFFF;
+  --blue:#2438C9; --mark:#FFE066;
+  --fig-a:#7586F7; --fig-b:#CFD5FA;
+  --display:"Bricolage Grotesque","Public Sans",system-ui,sans-serif;
+  --body:"Public Sans",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.5 var(--body)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+mark{background:var(--mark);color:inherit;padding:0 1px}
+
+.top{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;gap:20px;align-items:center;padding:14px 28px;border-bottom:1px solid var(--line)}
+.brand{font:700 22px/1 var(--display);letter-spacing:-.02em;border:0;background:none;padding:0}
+.searchbox{flex:1;max-width:720px;margin:0 auto;position:relative}
+#q{width:100%;height:46px;border:2px solid var(--ink);border-radius:23px;background:var(--plate);padding:0 46px 0 20px;font-size:16px}
+#q::placeholder{color:var(--soft)}
+#clear{position:absolute;right:8px;top:8px;width:30px;height:30px;border-radius:50%;border:0;background:var(--bg)}
+.tagrow{display:flex;gap:6px;overflow-x:auto;padding:10px 28px 0;scrollbar-width:none}
+.chip{flex:none;border:1px solid var(--line);background:none;border-radius:14px;padding:3px 10px;font-size:13px;color:var(--soft);white-space:nowrap}
+.chip:hover,.chip.sug{border-color:var(--blue);color:var(--blue)}
+.chip.sug{background:var(--plate)}
+
+main{padding:8px 28px 80px;max-width:1500px;margin:0 auto}
+h2.sec{font:700 clamp(28px,4vw,44px)/1 var(--display);letter-spacing:-.03em;margin:40px 0 18px;display:flex;align-items:baseline;gap:12px}
+h2.sec small{font:500 15px var(--body);color:var(--soft);letter-spacing:0}
+
+/* plates */
+.fig{background:var(--plate);color:var(--ink);display:grid;place-items:center;aspect-ratio:16/10;overflow:hidden}
+.fig svg{width:100%;height:100%;padding:6%}
+.fig-text{padding:9%;place-items:center start;background:var(--ink);color:#fff}
+.fig-text p{margin:0;font:600 clamp(14px,1.5vw,19px)/1.25 var(--display);display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden}
+.plate{display:block;align-self:start;width:100%;text-align:left;border:0;background:none;padding:0}
+.plate .fig{border-radius:3px;transition:box-shadow .15s}
+.plate:hover .fig,.plate[aria-current="true"] .fig{box-shadow:0 0 0 3px var(--blue)}
+.plate h3{font:600 17px/1.2 var(--display);letter-spacing:-.01em;margin:10px 0 3px}
+.plate>p{margin:0;color:var(--soft);font-size:13.5px}
+.kind{display:inline-block;font-size:12px;border:1px solid currentColor;border-radius:3px;padding:0 5px;margin-right:6px;color:var(--blue)}
+
+.now{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:28px}
+.now .plate h3{font-size:clamp(22px,2.4vw,30px);font-weight:700;letter-spacing:-.02em;margin-top:14px}
+.now .plate>p{font-size:15px}
+.queue .fig-text p{font-size:14px;-webkit-line-clamp:4}
+.queue{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:26px 22px}
+
+.colls{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:22px}
+.coll{background:var(--plate);border-radius:3px;padding:18px}
+.coll-open{display:block;width:100%;text-align:left;border:0;background:none;padding:0}
+.fan{display:flex;height:96px;margin-bottom:14px}
+.fan .fig{width:44%;flex:none;border:1px solid var(--line);margin-right:-16%;aspect-ratio:auto;height:100%}
+.fan .fig-text p{display:none}
+.fan .fig:nth-child(2){transform:translateY(6px)} .fan .fig:nth-child(3){transform:translateY(12px)}
+.coll h3{font:700 22px/1.1 var(--display);letter-spacing:-.02em;margin:0;text-transform:capitalize}
+.coll .n{color:var(--soft);font-size:13.5px}
+.coll ul{list-style:none;margin:10px 0 0;padding:10px 0 0;border-top:1px solid var(--line)}
+.coll li button{border:0;background:none;padding:2px 0;color:var(--blue);text-transform:capitalize}
+
+/* search results */
+.results{max-width:900px;margin:0 auto}
+.count{color:var(--soft);margin:22px 0 6px}
+.res{display:grid;grid-template-columns:150px 1fr;gap:18px;width:100%;text-align:left;border:0;border-top:1px solid var(--line);background:none;padding:18px 0}
+.res h3{font:600 19px/1.2 var(--display);margin:0 0 2px}
+.res .by{color:var(--soft);font-size:13.5px;margin:0 0 8px}
+.hit{margin:6px 0 0;font-size:14.5px}
+.hit-where{font-weight:600;color:var(--blue);margin-right:4px}
+.hit-more{margin:6px 0 0;color:var(--soft);font-size:13px}
+.res .fig-text{padding:0;place-items:center} .res .fig-text p{display:none} .res .fig-text::after{content:"No figure";font-size:12px;opacity:.7}
+#q::-webkit-search-cancel-button{display:none}
+.none{padding:60px 0;text-align:center;color:var(--soft)}
+
+/* detail sheet */
+#scrim{position:fixed;inset:0;background:rgba(18,23,43,.35);z-index:9;opacity:0;pointer-events:none;transition:opacity .2s}
+#sheet{position:fixed;top:0;right:0;bottom:0;width:min(600px,100%);background:var(--plate);z-index:10;overflow-y:auto;transform:translateX(102%);transition:transform .25s ease;padding:0 0 60px}
+body.open #sheet{transform:none} body.open #scrim{opacity:1;pointer-events:auto}
+.close{position:sticky;top:12px;float:right;margin:12px 12px 0 0;z-index:2;border:2px solid var(--ink);background:var(--plate);border-radius:18px;padding:4px 14px;font-weight:600}
+.d-fig{margin:0;background:var(--bg);padding:28px 28px 12px;clear:both}
+.d-fig .fig{border-radius:3px}
+.d-fig figcaption{font-size:13px;color:var(--soft);padding:10px 0 4px}
+.d-head,.d-controls,.d-sec{padding:0 28px}
+.d-title{font:700 30px/1.08 var(--display);letter-spacing:-.025em;margin:22px 0 8px}
+.d-authors{margin:0;font-weight:500}
+.d-cite{margin:2px 0 0;color:var(--soft)}
+.d-controls{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;margin:20px 0 6px}
+.d-status{display:inline-flex;border:2px solid var(--ink);border-radius:20px;overflow:hidden}
+.d-status button{border:0;background:none;padding:6px 14px;font-weight:500}
+.d-status button[aria-pressed="true"]{background:var(--ink);color:#fff}
+.d-actions{display:flex;gap:8px}
+.d-actions button,.d-save,.d-cancel{border:2px solid var(--blue);border-radius:20px;padding:6px 16px;font-weight:600;background:none;color:var(--blue)}
+.d-read,.d-save{background:var(--blue)!important;color:#fff!important}
+.d-sec{margin-top:26px}
+.d-sec h3{font:700 18px/1 var(--display);margin:0 0 8px}
+.d-sec-head{display:flex;justify-content:space-between;align-items:baseline}
+.d-edit{border:0;background:none;color:var(--blue);font-weight:600;padding:0}
+.d-sec p{margin:0 0 10px;max-width:62ch} .d-sec ul{margin:0 0 10px;padding-left:20px}
+.d-empty{color:var(--soft)}
+.d-notes-edit{width:100%;border:2px solid var(--ink);border-radius:6px;padding:10px;line-height:1.5}
+.d-notes-btns{display:flex;gap:8px;margin-top:8px}
+.d-taglist{display:flex;flex-wrap:wrap;gap:6px}
+.tag{display:inline-flex;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.tag button{border:0;background:none;padding:3px 4px 3px 10px;font-size:13.5px}
+.tag .tag-x{padding:3px 9px 3px 4px;color:var(--soft)}
+.tag-go:hover{color:var(--blue)}
+.tag-add{border:1px dashed var(--soft);border-radius:14px;padding:3px 10px;width:110px;font-size:13.5px;background:none}
+.d-pub dl{margin:0;display:grid;grid-template-columns:1fr 1fr;gap:10px 20px}
+.d-pub dt{font-size:12.5px;color:var(--soft)} .d-pub dd{margin:0;overflow-wrap:anywhere}
+.d-pub a{color:var(--blue)} code{font-size:13px}
+
+@media (max-width:700px){
+  .top{padding:10px 16px;gap:12px} .brand{font-size:19px}
+  .tagrow{padding:8px 16px 0} main{padding:0 16px 60px}
+  .now{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;gap:14px;margin:0 -16px;padding:0 16px 6px;scrollbar-width:none}
+  .now .plate{flex:0 0 84%;scroll-snap-align:center}
+  .queue{grid-template-columns:1fr 1fr;gap:20px 14px} .queue .plate h3{font-size:15px}
+  .res{grid-template-columns:84px 1fr;gap:12px}
+  #sheet{width:100%;transform:translateY(102%)}
+  .d-fig{padding:16px 16px 8px} .d-head,.d-controls,.d-sec{padding:0 16px} .d-title{font-size:25px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<style>/* Gallery variant: overrides on top of mock A */
+:root{--bg:#D9D6D0;--ink:#221F1C;--soft:#676159;--line:#BDB8AF;--plate:#FCFBF8;--blue:#7A1F2B;--mark:#F3D675;--fig-a:#C2636E;--fig-b:#EBCFD2;--display:"Instrument Serif",Georgia,serif;--body:"Instrument Sans",system-ui,sans-serif}
+.top{border-bottom:0;padding-top:18px}
+.brand{font:italic 400 32px/1 var(--display);letter-spacing:0}
+#q{border:0;border-bottom:1.5px solid var(--ink);border-radius:0;background:none;padding-left:2px}
+#q:focus{outline:0;border-bottom-color:var(--blue);border-bottom-width:3px}
+.chip{border-radius:0;border-color:transparent transparent var(--line);padding:3px 1px;margin-right:10px}
+.chip.sug{background:none}
+h2.sec{font:italic 400 clamp(36px,4.8vw,58px)/1 var(--display);letter-spacing:-.01em;margin:60px 0 26px}
+h2.sec small{font-style:normal}
+.plate .fig,.d-fig .fig,.res .fig{border:5px solid #2A2521;border-radius:0;box-shadow:0 16px 22px -16px rgba(40,30,20,.6);transition:transform .15s,box-shadow .15s}
+.plate:hover .fig,.plate[aria-current="true"] .fig{box-shadow:0 26px 30px -18px rgba(40,30,20,.65);transform:translateY(-3px)}
+.res .fig{border-width:3px}
+.plate h3{font:400 22px/1.12 var(--display);letter-spacing:0;margin-top:18px}
+.now .plate h3{font-weight:400;font-size:clamp(30px,3.2vw,42px);letter-spacing:-.005em;margin-top:22px}
+.now{gap:44px} .queue{gap:40px 30px}
+.fig-text{background:var(--bg);color:var(--ink)}
+.fig-text p{font:italic 400 clamp(16px,1.7vw,21px)/1.2 var(--display)}
+.queue .fig-text p{font-size:16px}
+.coll{background:none;border-top:1.5px solid var(--ink);border-radius:0;padding:18px 0 0}
+.coll h3{font:400 30px/1.05 var(--display);letter-spacing:0}
+.fan .fig{border:3px solid #2A2521}
+.res h3{font:400 25px/1.12 var(--display)}
+.d-title{font:400 40px/1.02 var(--display);letter-spacing:-.005em}
+.d-sec h3{font:italic 400 23px/1 var(--display)}
+.d-abstract p{font-size:16px;line-height:1.6}
+.d-status,.d-actions button,.d-save,.d-cancel,.close,.tag,.tag-add,.d-notes-edit{border-radius:0}
+.d-status,.d-actions button,.d-save,.d-cancel,.close{border-width:1.5px}
+@media (max-width:700px){.now{gap:18px}.queue{gap:28px 16px}.plate h3{font-size:19px}.d-title{font-size:32px}}
+</style>
+</head>
+<body>
+<header class="top">
+  <button class="brand" id="home">Stacks</button>
+  <div class="searchbox">
+    <input id="q" type="search" placeholder="Search titles, full text and #tags" aria-label="Search" autocomplete="off">
+    <button id="clear" aria-label="Clear search" hidden>×</button>
+  </div>
+</header>
+<div class="tagrow" id="tagrow"></div>
+<main id="main"></main>
+<div id="scrim"></div>
+<aside id="sheet" aria-label="Paper details"><button class="close">Close</button><div id="detail"></div></aside>
+
+<script>
+// Shared mock data and behaviour for the three UI mocks. Nothing here talks to stacks:
+// abstracts are paraphrased, passages are stand-ins, figures are simple redrawings.
+(function () {
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // ---------- stand-in figures (themeable: currentColor, --fig-a, --fig-b) ----------
+  const A = 'var(--fig-a)', B = 'var(--fig-b)';
+  const svg = (inner) => `<svg viewBox="0 0 320 200" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="1.5" font-size="9.5" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+  const T = (x, y, s, anchor = 'middle', extra = '') => `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="currentColor" stroke="none" ${extra}>${s}</text>`;
+  const ylab = (s) => T(18, 96, s, 'middle', 'transform="rotate(-90 18 96)"');
+  const arrow = (x1, y1, x2, y2, c = 'currentColor') => {
+    const a = Math.atan2(y2 - y1, x2 - x1), h = 6;
+    const p = (d) => `${(x2 - h * Math.cos(a + d)).toFixed(1)} ${(y2 - h * Math.sin(a + d)).toFixed(1)}`;
+    return `<path d="M${x1} ${y1}L${x2} ${y2}M${p(0.45)}L${x2} ${y2}L${p(-0.45)}" stroke="${c}"/>`;
+  };
+  function bars(groups, labels, y) {
+    const w = 244 / groups.length, fills = [A, B, 'none'];
+    let s = `<path d="M48 22V168H300"/>` + ylab(y);
+    groups.forEach((g, i) => {
+      const bw = (w * 0.7) / g.length, x0 = 48 + i * w + w * 0.15;
+      g.forEach((v, j) => { s += `<rect x="${(x0 + j * bw).toFixed(1)}" y="${168 - v * 135}" width="${(bw - 2).toFixed(1)}" height="${v * 135}" fill="${fills[j]}" stroke-width="1"/>`; });
+      s += T(48 + i * w + w / 2, 184, labels[i]);
+    });
+    return svg(s);
+  }
+  const box = (x, y, w, h, label, fill = 'none') => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4" fill="${fill}"/>` + T(x + w / 2, y + h / 2 + 3.5, label);
+  const FIG = {
+    transformer: () => svg(
+      `<rect x="52" y="44" width="96" height="112" rx="6" stroke-dasharray="3 4"/><rect x="172" y="20" width="96" height="136" rx="6" stroke-dasharray="3 4"/>` +
+      box(62, 118, 76, 28, 'Self-attention', A) + box(62, 56, 76, 28, 'Feed forward') +
+      box(182, 118, 76, 28, 'Self-attention', A) + box(182, 76, 76, 28, 'Cross-attention', A) + box(182, 32, 76, 28, 'Feed forward') +
+      arrow(100, 118, 100, 86) + arrow(220, 118, 220, 106) + arrow(220, 76, 220, 62) + arrow(148, 70, 180, 88) +
+      arrow(100, 180, 100, 148) + arrow(220, 180, 220, 148) + T(100, 194, 'Inputs') + T(220, 194, 'Outputs (shifted)')),
+    obligation: () => bars([[0.82, 0.86], [0.78, 0.84], [0.9, 0.88], [0.8, 0.83]], ['Physical', 'Psych.', 'Promise', 'Role'], 'Still obligated (%)'),
+    prospect: () => svg(
+      `<path d="M160 18V184M28 100H292" stroke-width="1"/>` +
+      `<path d="M160 100C186 62 236 50 290 44" stroke="${A}" stroke-width="3"/><path d="M160 100C144 152 96 174 30 180" stroke="${A}" stroke-width="3"/>` +
+      T(288, 114, 'Gains', 'end') + T(32, 92, 'Losses', 'start') + T(166, 26, 'Value', 'start')),
+    fmri: () => bars([[0.85, 0.35, 0.3], [0.8, 0.4, 0.35], [0.3, 0.75, 0.7], [0.35, 0.8, 0.72]], ['Med. frontal', 'Post. cingulate', 'DLPFC', 'Parietal'], 'Signal change'),
+    intuition: () => svg(
+      box(22, 30, 80, 30, "A's intuition", A) + box(122, 30, 80, 30, "A's judgment") + box(222, 30, 80, 30, "A's reasoning") +
+      box(22, 140, 80, 30, "B's reasoning") + box(122, 140, 80, 30, "B's judgment") + box(222, 140, 80, 30, "B's intuition", A) +
+      arrow(102, 45, 120, 45) + arrow(202, 45, 220, 45) + arrow(222, 155, 204, 155) + arrow(122, 155, 104, 155) +
+      arrow(262, 62, 262, 138) + arrow(62, 138, 62, 62) + `<path d="M162 62V138" stroke-dasharray="3 4"/>`),
+    heat: () => svg(
+      `<path d="M48 22V168H300"/><path d="M48 166C92 164 104 62 300 42" stroke="${A}" stroke-width="3"/>` +
+      [[70, 160], [92, 138], [112, 106], [140, 80], [176, 62], [220, 52], [268, 45]].map(([x, y]) => `<circle cx="${x}" cy="${y}" r="3.5" fill="currentColor" stroke="none"/>`).join('') +
+      `<path d="M48 40H300" stroke-dasharray="3 4" stroke-width="1"/>` + T(296, 34, '5.94', 'end') + T(174, 186, 'T / θ') + ylab('Specific heat')),
+    dyad: () => svg(
+      `<circle cx="96" cy="100" r="46" fill="${A}"/><circle cx="232" cy="100" r="26"/>` + T(96, 104, 'A (adult-like)') + T(232, 104, 'C') +
+      arrow(144, 100, 204, 100) + T(174, 90, 'does to') + T(232, 144, 'child-like') +
+      `<path d="M96 30C140 6 200 6 232 68" stroke-dasharray="3 4"/>` + T(166, 16, 'B: observer links the dyad')),
+    rnn: () => svg(
+      [60, 140, 220].map((x, i) => box(x, 86, 44, 30, 'h' + (i + 1), A) + box(x, 150, 44, 26, 'x' + (i + 1)) + box(x, 26, 44, 26, 'y' + (i + 1)) + arrow(x + 22, 150, x + 22, 118) + arrow(x + 22, 86, x + 22, 54)).join('') +
+      arrow(104, 101, 138, 101) + arrow(184, 101, 218, 101) + arrow(264, 101, 296, 101)),
+  };
+
+  // ---------- items ----------
+  const items = [
+    {
+      key: 'vaswani2017attention', kind: 'paper', type: 'Conference paper', title: 'Attention Is All You Need',
+      authors: ['Ashish Vaswani', 'Noam Shazeer', 'Niki Parmar', 'Jakob Uszkoreit', 'Llion Jones', 'Aidan N. Gomez', 'Łukasz Kaiser', 'Illia Polosukhin'],
+      year: 2017, venue: 'Advances in Neural Information Processing Systems', volume: '30', id: 'arXiv:1706.03762', added: '2026-11-02',
+      files: 'original.pdf, source/arxiv.html', tags: ['status/reading', 'collection/language-models', 'topic/transformers', 'topic/attention'],
+      fig: 'transformer', figNo: 1, caption: 'The Transformer model architecture.',
+      abstract: 'Sequence transduction models have relied on recurrent or convolutional networks joined by an attention mechanism. This paper proposes the Transformer, an architecture built only from attention, with no recurrence and no convolution. On two machine translation tasks it reaches better quality than earlier systems while training in a fraction of the time, because it parallelises so well. It also carries over to English constituency parsing with both large and limited training data.',
+      notes: 'Section 3.2 is the part to reread: scaled dot-product attention, then multi-head.\n\n- Why divide by the square root of the key dimension? Large dot products push softmax into flat regions.\n- Compare the per-layer complexity table with the RNN numbers before group meeting.',
+      sections: [
+        { h: '3.2 Attention', text: 'An attention function maps a query and a set of key-value pairs to an output. The output is a weighted sum of the values, where the weight for each value comes from how well the query matches the corresponding key.' },
+        { h: '4 Why self-attention', text: 'Self-attention connects all positions with a constant number of sequential operations, whereas a recurrent layer needs a number that grows with sequence length. Shorter paths between positions make long-range dependencies easier to learn.' },
+        { h: '6.1 Machine translation', text: 'On English-to-German the large model improves on the best previously reported systems, including ensembles, by more than two BLEU, at a small share of their training cost.' },
+      ],
+    },
+    {
+      key: 'buckwalter2015inability', kind: 'paper', type: 'Journal article', title: 'Inability and Obligation in Moral Judgment',
+      authors: ['Wesley Buckwalter', 'John Turri'], year: 2015, venue: 'PLOS ONE', volume: '10(8)', pages: 'e0136589', id: 'doi:10.1371/journal.pone.0136589', added: '2026-11-15',
+      files: 'original.pdf', tags: ['status/reading', 'collection/moral-judgment/ought-implies-can', 'method/experiment', 'topic/obligation'],
+      fig: 'obligation', figNo: 2, caption: 'Share of participants attributing an obligation to an agent who is unable to fulfil it, by type of inability.',
+      abstract: 'Philosophers often hold that "ought implies can": nobody is obligated to do what they are unable to do. Across eight experiments the authors test whether ordinary moral judgment follows this principle. It does not. Participants readily said that agents had obligations they could not fulfil, whether the inability was physical or psychological and whatever its cause. Judgments of blame, by contrast, did track ability, which suggests that the principle confuses obligation with blame.',
+      notes: 'Key move: separate "is obligated" from "is to blame". Ability matters for blame only.\n\nCheck how the later replication handles the forced-choice wording.',
+      sections: [
+        { h: 'Introduction', text: 'The principle that ought implies can is widely treated as a conceptual truth of moral thought. If it were, competent speakers should refuse to attribute obligations to agents who are plainly unable to act.' },
+        { h: 'Experiment 3', text: 'Participants read about a lifeguard who becomes physically unable to reach a drowning swimmer. Most still agreed that he was obligated to save the swimmer, while denying that he deserved blame for failing.' },
+        { h: 'General discussion', text: 'Across designs, attributions of moral obligation were insensitive to inability. Blame attributions fell sharply when the agent could not act, so commonsense morality rejects ought implies can while keeping a link between blame and ability.' },
+      ],
+    },
+    {
+      key: 'kahneman1979prospect', kind: 'paper', type: 'Journal article', title: 'Prospect Theory: An Analysis of Decision under Risk',
+      authors: ['Daniel Kahneman', 'Amos Tversky'], year: 1979, venue: 'Econometrica', volume: '47(2)', pages: '263–291', id: 'doi:10.2307/1914185', added: '2026-10-21',
+      files: 'original.pdf', tags: ['status/to-read', 'collection/decision-theory', 'topic/loss-aversion', 'topic/risk'],
+      fig: 'prospect', figNo: 3, caption: 'A hypothetical value function: concave for gains, convex and steeper for losses.',
+      abstract: 'The paper criticises expected utility theory as a description of how people choose under risk and offers an alternative, prospect theory. Choices among risky prospects show effects that utility theory cannot accommodate: people underweight merely probable outcomes relative to certain ones, and they discard components shared by all the prospects on offer. In the new account value attaches to gains and losses rather than to final assets, and probabilities are replaced by decision weights. The value function is concave for gains, convex for losses, and steeper for losses than for gains.',
+      notes: '',
+      sections: [
+        { h: '2 Critique', text: 'The certainty effect: people overweight outcomes that are considered certain relative to outcomes that are merely probable, which produces risk aversion in choices involving sure gains.' },
+        { h: '3 Theory: the value function', text: 'Losses loom larger than gains. The aggravation of losing a sum of money appears greater than the pleasure of gaining the same amount, so the value function is steeper for losses. This asymmetry is what later work calls loss aversion.' },
+        { h: '3 Theory: the weighting function', text: 'Decision weights are not probabilities. Very low probabilities are generally overweighted, which helps explain the appeal of both insurance and gambling.' },
+      ],
+    },
+    {
+      key: 'greene2001fmri', kind: 'paper', type: 'Journal article', title: 'An fMRI Investigation of Emotional Engagement in Moral Judgment',
+      authors: ['Joshua D. Greene', 'R. Brian Sommerville', 'Leigh E. Nystrom', 'John M. Darley', 'Jonathan D. Cohen'], year: 2001, venue: 'Science', volume: '293(5537)', pages: '2105–2108', id: 'doi:10.1126/science.1062872', added: '2026-11-09',
+      files: 'original.pdf', tags: ['status/to-read', 'collection/moral-judgment', 'method/fmri', 'topic/emotion'],
+      fig: 'fmri', figNo: 1, caption: 'Activity by brain area for moral-personal, moral-impersonal and non-moral dilemmas.',
+      abstract: 'Why do most people accept diverting a trolley to save five lives but refuse to push a person off a footbridge for the same result? The authors propose that the two dilemmas engage emotion to different degrees. Brain imaging showed that personal moral dilemmas produced more activity in areas associated with emotion and less in areas associated with working memory. Reaction times fit the same picture: judging a personal violation appropriate took longer, as if an emotional response had to be overridden.',
+      notes: '',
+      sections: [
+        { h: 'Main text', text: 'The footbridge dilemma is up close and personal in a way the trolley dilemma is not. We hypothesised that the thought of pushing someone to their death is more emotionally salient than the thought of hitting a switch.' },
+        { h: 'Results', text: 'Areas associated with emotion were significantly more active in the moral-personal condition. Areas associated with working memory showed the reverse pattern.' },
+      ],
+    },
+    {
+      key: 'haidt2001emotional', kind: 'paper', type: 'Journal article', title: 'The Emotional Dog and Its Rational Tail: A Social Intuitionist Approach to Moral Judgment',
+      authors: ['Jonathan Haidt'], year: 2001, venue: 'Psychological Review', volume: '108(4)', pages: '814–834', id: 'doi:10.1037/0033-295X.108.4.814', added: '2026-11-09',
+      files: 'original.pdf', tags: ['status/to-read', 'collection/moral-judgment', 'topic/intuition', 'topic/emotion'],
+      fig: 'intuition', figNo: 2, caption: 'The social intuitionist model: intuition drives judgment, and reasoning follows.',
+      abstract: 'Research on moral judgment has been dominated by rationalist models in which judgment is the product of reasoning. This article argues that moral reasoning is usually a post hoc construction, produced after a judgment has already been reached. It proposes a social intuitionist model in which quick intuitions come first and reasoning mainly serves to justify them and to persuade other people. Evidence from social, cultural and evolutionary psychology is reviewed in its support.',
+      notes: '',
+      sections: [
+        { h: 'The social intuitionist model', text: 'Moral intuition is the sudden appearance in consciousness of a moral judgment, including an affective valence, without any awareness of having gone through steps of searching or weighing evidence.' },
+        { h: 'Four reasons to doubt the causal importance of reason', text: 'People are often dumbfounded: they hold to a moral judgment while admitting that they cannot find reasons for it. The reasoning process looks more like a lawyer defending a client than a judge seeking truth.' },
+      ],
+    },
+    {
+      key: 'bender2020climbing', kind: 'paper', type: 'Conference paper', title: 'Climbing towards NLU: On Meaning, Form, and Understanding in the Age of Data',
+      authors: ['Emily M. Bender', 'Alexander Koller'], year: 2020, venue: 'Proceedings of ACL', pages: '5185–5198', id: 'doi:10.18653/v1/2020.acl-main.463', added: '2026-11-11',
+      files: 'original.pdf', tags: ['status/to-read', 'collection/language-models', 'topic/meaning'],
+      fig: null,
+      abstract: 'Large neural language models have done well on many language tasks, and that success is often described as understanding. The authors argue that a system trained only on form has no way to learn meaning, where meaning is the relation between linguistic form and something outside language. They illustrate the point with a thought experiment and call for more careful claims about what such models have achieved.',
+      notes: '',
+      sections: [
+        { h: '4 The octopus test', text: 'An octopus taps an undersea cable and learns to predict the statistical patterns of the messages passing between two islanders. It can continue a conversation plausibly, yet it has never seen what any of the words refer to.' },
+      ],
+    },
+    {
+      key: 'karpathy2015unreasonable', kind: 'web', type: 'Blog post', title: 'The Unreasonable Effectiveness of Recurrent Neural Networks',
+      authors: ['Andrej Karpathy'], year: 2015, venue: 'karpathy.github.io', id: 'karpathy.github.io/2015/05/21/rnn-effectiveness', added: '2026-11-12',
+      files: 'original.html', tags: ['status/to-read', 'collection/language-models', 'topic/rnn'],
+      fig: 'rnn', figNo: 1, caption: 'A recurrent network unrolled over three steps.',
+      abstract: 'A long blog post showing what character-level recurrent networks can generate after training on plain text: Shakespeare, Wikipedia markup, LaTeX and source code. It explains how the models work, shows samples, and looks inside the network at individual cells that track things like quotes and line length.',
+      notes: 'Read alongside Vaswani for the "why self-attention" comparison.',
+      sections: [
+        { h: 'Character-level language models', text: 'We give the network a large chunk of text and ask it to model the probability of the next character given the characters before it. Sampling from it then generates new text one character at a time.' },
+      ],
+    },
+    {
+      key: 'readinggroup2026thread', kind: 'post', type: 'Post', title: 'Thread: three experiments that changed how we teach ought implies can',
+      authors: ['@moralpsych-reading-group'], year: 2026, venue: 'Bluesky', id: 'bsky.app/profile/moralpsych-reading-group', added: '2026-11-14',
+      files: 'original.html', tags: ['status/to-read', 'collection/moral-judgment/ought-implies-can'],
+      fig: null,
+      abstract: 'A short thread (invented for this mock) collecting three experimental papers on inability and obligation, with one-line takeaways for each.',
+      notes: '',
+      sections: [{ h: 'Post', text: 'If you teach ought implies can as obvious, try these three studies first. Students separate obligation from blame faster than the textbooks do.' }],
+    },
+    {
+      key: 'einstein1907plancksche', kind: 'paper', type: 'Journal article', title: 'Die Plancksche Theorie der Strahlung und die Theorie der spezifischen Wärme',
+      authors: ['Albert Einstein'], year: 1907, venue: 'Annalen der Physik', volume: '327(1)', pages: '180–190', id: 'doi:10.1002/andp.19063270110', added: '2026-10-04',
+      files: 'original.pdf', tags: ['status/read', 'collection/physics-history', 'topic/quantum'],
+      fig: 'heat', figNo: 1, caption: 'Specific heat against temperature, with measured values for diamond.',
+      abstract: 'Einstein applies Planck\'s quantum hypothesis to the vibrations of atoms in a solid. If each oscillator can only take energies in whole multiples of a quantum, the specific heat of a solid must fall towards zero at low temperature rather than staying at the classical value. The predicted curve is compared with measurements on diamond.',
+      notes: 'First application of quanta outside radiation. The single-frequency assumption is what Debye later relaxes.',
+      sections: [{ h: '§2', text: 'The specific heat of every solid should approach the classical value at high temperature and fall away as the temperature drops, at a rate set by a single characteristic frequency of the material.' }],
+    },
+    {
+      key: 'govrin2014abc', kind: 'paper', type: 'Journal article', title: 'The ABC of Moral Development: An Attachment Approach to Moral Judgment',
+      authors: ['Aner Govrin'], year: 2014, venue: 'Frontiers in Psychology', volume: '5', pages: '6', id: 'doi:10.3389/fpsyg.2014.00006', added: '2026-10-28',
+      files: 'original.pdf', tags: ['status/read', 'collection/moral-judgment', 'topic/attachment', 'topic/intuition'],
+      fig: 'dyad', figNo: 1, caption: 'The dyad behind a moral judgment: an adult-like party acting on a child-like one.',
+      abstract: 'The article proposes that moral judgment grows out of the infant\'s experience of care. From early interactions with a caregiver, the child builds a schema of a dyad made of a strong, adult-like party and a dependent, child-like one. Later moral situations are understood by fitting them to that schema, which explains why judgments are fast, intuitive and sensitive to who is vulnerable.',
+      notes: '',
+      sections: [{ h: 'The attachment approach', text: 'Moral situations are decoded by computing the relation between two parties, A and C. The observer asks who is dependent and who has power, and intuition supplies the verdict before reasoning begins.' }],
+    },
+  ];
+  const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
+
+  // ---------- model helpers ----------
+  const STATUSES = [['to-read', 'To read'], ['reading', 'Reading'], ['read', 'Read']];
+  const status = (it) => (it.tags.find((t) => t.startsWith('status/')) || '').slice(7) || null;
+  function setStatus(it, s) { it.tags = it.tags.filter((t) => !t.startsWith('status/')); if (s) it.tags.unshift('status/' + s); }
+  const withStatus = (s) => items.filter((i) => status(i) === s);
+  const userTags = (it) => it.tags.filter((t) => !t.startsWith('status/'));
+  const authorsShort = (it) => { const last = (n) => (n[0] === '@' ? n : n.split(' ').pop()); const a = it.authors; return a.length > 2 ? `${last(a[0])} et al.` : a.map(last).join(' & '); };
+  const where = (it) => [it.venue, it.volume, it.pages].filter(Boolean).join(', ');
+  const KIND = { web: 'Web page', post: 'Post' };
+
+  function collections() {
+    const set = new Set();
+    items.forEach((i) => i.tags.forEach((t) => { if (t.startsWith('collection/')) { const p = t.split('/'); for (let n = 2; n <= p.length; n++) set.add(p.slice(0, n).join('/')); } }));
+    return [...set].sort().map((tag) => ({ tag, name: tag.split('/').pop().replace(/-/g, ' '), depth: tag.split('/').length - 2, items: items.filter((i) => i.tags.some((t) => t === tag || t.startsWith(tag + '/'))) }));
+  }
+  function allTags() {
+    const m = new Map();
+    items.forEach((i) => i.tags.forEach((t) => m.set(t, (m.get(t) || 0) + 1)));
+    return [...m].map(([tag, count]) => ({ tag, count })).sort((a, b) => a.tag.localeCompare(b.tag));
+  }
+
+  // ---------- search: free text + inline #tags ----------
+  const tagMatch = (tag, q) => tag.startsWith(q) || tag.includes('/' + q) || (q.includes('/') && tag.includes(q));
+  const rx = (words) => new RegExp('\\b(' + words.map((w) => esc(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length).join('|') + ')', 'gi');
+  const mark = (text, words) => (words.length ? esc(text).replace(rx(words), '<mark>$1</mark>') : esc(text));
+  function snippet(text, phrase, words) {
+    const low = text.toLowerCase();
+    let i = low.indexOf(phrase), len = phrase.length;
+    if (i < 0) { for (const w of words) { i = low.indexOf(w); if (i >= 0) { len = w.length; break; } } }
+    if (i < 0) return null;
+    let a = Math.max(0, i - 70), b = Math.min(text.length, i + len + 110);
+    if (a > 0) a = text.indexOf(' ', a) + 1;
+    if (b < text.length) b = text.lastIndexOf(' ', b);
+    return (a > 0 ? '… ' : '') + mark(text.slice(a, b), words) + (b < text.length ? ' …' : '');
+  }
+  function search(q) {
+    const toks = q.trim().split(/\s+/).filter(Boolean);
+    const tags = toks.filter((t) => t[0] === '#').map((t) => t.slice(1).toLowerCase()).filter(Boolean);
+    const words = toks.filter((t) => t[0] !== '#').map((t) => t.toLowerCase());
+    const last = q.split(/\s/).pop();
+    const suggest = last[0] === '#' ? allTags().filter((t) => tagMatch(t.tag, last.slice(1).toLowerCase()) && t.tag !== last.slice(1)).slice(0, 6) : [];
+    const phrase = words.join(' '), results = [];
+    for (const it of items) {
+      if (!tags.every((tt) => it.tags.some((t) => tagMatch(t, tt)))) continue;
+      const body = [['Abstract', it.abstract], ['Your notes', it.notes], ...it.sections.map((s) => [s.h, s.text])];
+      const all = [it.title, it.authors.join(' '), ...body.map((f) => f[1])].join('\n').toLowerCase();
+      if (!words.every((w) => all.includes(w))) continue;
+      const hits = words.length ? body.map(([h, text]) => ({ where: h, html: snippet(text, phrase, words) })).filter((h) => h.html) : [];
+      results.push({ item: it, titleHTML: mark(it.title, words), hits: hits.slice(0, 3), more: Math.max(0, hits.length - 3) });
+    }
+    return { tags, words, suggest, results };
+  }
+  const applySuggest = (q, tag) => q.replace(/\S*$/, '#' + tag + ' ');
+  const hitsHTML = (r) => r.hits.map((h) => `<p class="hit"><span class="hit-where">${esc(h.where)}</span> ${h.html}</p>`).join('') + (r.more ? `<p class="hit-more">${r.more} more passage${r.more > 1 ? 's' : ''} in this paper</p>` : '');
+
+  // ---------- figure + detail markup shared by all mocks (each mock styles it) ----------
+  function fig(it) {
+    if (it.fig) return `<div class="fig">${FIG[it.fig]()}</div>`;
+    return `<div class="fig fig-text"><p>${esc(it.abstract.split(/(?<=[.?])\s/)[0])}</p></div>`;
+  }
+  const notesHTML = (n) => n.split(/\n\n+/).map((b) => (/^- /.test(b) ? '<ul>' + b.split('\n').map((l) => `<li>${esc(l.replace(/^- /, ''))}</li>`).join('') + '</ul>' : `<p>${esc(b)}</p>`)).join('');
+  function detailHTML(it) {
+    const st = status(it), orig = it.files.includes('pdf') ? 'Open PDF' : 'Open saved page';
+    const row = (k, v) => (v ? `<div><dt>${k}</dt><dd>${v}</dd></div>` : '');
+    return `
+      <figure class="d-fig">${fig(it)}${it.fig ? `<figcaption>Figure ${it.figNo}. ${esc(it.caption)}</figcaption>` : ''}</figure>
+      <header class="d-head">
+        <h2 class="d-title">${esc(it.title)}</h2>
+        <p class="d-authors">${esc(it.authors.join(', '))}</p>
+        <p class="d-cite">${esc(where(it))}, ${it.year}</p>
+      </header>
+      <div class="d-controls">
+        <div class="d-status" role="group" aria-label="Reading status">${STATUSES.map(([s, l]) => `<button type="button" data-status="${s}" aria-pressed="${st === s}">${l}</button>`).join('')}</div>
+        <div class="d-actions"><button type="button" class="d-read">Read</button><button type="button" class="d-orig">${orig}</button></div>
+      </div>
+      <section class="d-sec d-abstract"><h3>Abstract</h3><p>${esc(it.abstract)}</p></section>
+      <section class="d-sec d-notes"><div class="d-sec-head"><h3>Notes</h3><button type="button" class="d-edit">${it.notes ? 'Edit' : 'Write a note'}</button></div>
+        <div class="d-notes-body">${it.notes ? notesHTML(it.notes) : '<p class="d-empty">No notes yet.</p>'}</div></section>
+      <section class="d-sec d-tags"><h3>Tags</h3><div class="d-taglist">${userTags(it).map((t) => `<span class="tag"><button type="button" class="tag-go" data-tag="${esc(t)}">${esc(t)}</button><button type="button" class="tag-x" data-tag="${esc(t)}" aria-label="Remove tag ${esc(t)}">×</button></span>`).join('')}<input class="tag-add" placeholder="Add tag" aria-label="Add tag" list="alltags"></div></section>
+      <section class="d-sec d-pub"><h3>Publication</h3><dl>
+        ${row('Published in', esc(it.venue))}${row('Volume', it.volume)}${row('Pages', it.pages)}${row('Year', it.year)}${row('Type', it.type)}
+        ${row('Identifier', `<a href="#" onclick="return false">${esc(it.id)}</a>`)}${row('Citekey', `<code>${it.key}</code>`)}${row('Added', it.added)}${row('Files', esc(it.files))}
+      </dl></section>`;
+  }
+  // on = { changed(): re-render everything, tag(t): search for a tag }
+  function bindDetail(root, it, on) {
+    root.onclick = (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.dataset.status) { setStatus(it, b.dataset.status); on.changed(); }
+      else if (b.classList.contains('tag-x')) { it.tags = it.tags.filter((t) => t !== b.dataset.tag); on.changed(); }
+      else if (b.classList.contains('tag-go')) on.tag(b.dataset.tag);
+      else if (b.classList.contains('d-edit')) {
+        root.querySelector('.d-edit').hidden = true;
+        root.querySelector('.d-notes-body').innerHTML = `<textarea class="d-notes-edit" rows="7" aria-label="Notes (markdown)">${esc(it.notes)}</textarea><div class="d-notes-btns"><button type="button" class="d-save">Save note</button><button type="button" class="d-cancel">Cancel</button></div>`;
+        root.querySelector('textarea').focus();
+      } else if (b.classList.contains('d-save')) { it.notes = root.querySelector('textarea').value.trim(); on.changed(); }
+      else if (b.classList.contains('d-cancel')) on.changed();
+      else if (b.classList.contains('d-read') || b.classList.contains('d-orig')) { b.textContent = 'Not in this mock'; b.disabled = true; }
+    };
+    const add = root.querySelector('.tag-add');
+    if (add) add.onkeydown = (e) => { if (e.key === 'Enter' && add.value.trim()) { const t = add.value.trim().replace(/^#/, ''); if (!it.tags.includes(t)) it.tags.push(t); on.changed(); } };
+  }
+  document.addEventListener('DOMContentLoaded', () => {
+    const dl = document.createElement('datalist'); dl.id = 'alltags';
+    dl.innerHTML = allTags().map((t) => `<option value="${esc(t.tag)}">`).join(''); document.body.append(dl);
+  });
+
+  window.Stacks = { items, byKey, esc, status, setStatus, withStatus, userTags, authorsShort, where, KIND, collections, allTags, search, applySuggest, hitsHTML, mark, fig, detailHTML, bindDetail };
+})();
+</script>
+<script>
+const S = Stacks, $ = (s) => document.querySelector(s), q = $('#q');
+let sel = null;
+const sub = (it) => `${it.kind !== 'paper' ? `<span class="kind">${S.KIND[it.kind]}</span>` : ''}${S.esc(S.authorsShort(it))}, ${it.year}`;
+const plate = (it) => `<button class="plate" data-key="${it.key}" aria-current="${sel === it.key}">${S.fig(it)}<h3>${S.esc(it.title)}</h3><p>${sub(it)}</p></button>`;
+
+function home() {
+  const reading = S.withStatus('reading'), todo = S.withStatus('to-read'), cs = S.collections();
+  $('#main').innerHTML = `
+    <h2 class="sec">Reading <small>${reading.length}</small></h2>
+    <div class="now">${reading.map(plate).join('') || '<p class="none">Nothing in progress. Mark a paper as Reading to pin it here.</p>'}</div>
+    <h2 class="sec">To read <small>${todo.length}</small></h2>
+    <div class="queue">${todo.map(plate).join('')}</div>
+    <h2 class="sec">Collections <small>${cs.filter((c) => !c.depth).length}</small></h2>
+    <div class="colls">${cs.filter((c) => !c.depth).map((c) => `
+      <div class="coll"><button class="coll-open" data-tag="${c.tag}">
+        <div class="fan">${c.items.slice(0, 3).map(S.fig).join('')}</div>
+        <h3>${c.name}</h3><span class="n">${c.items.length} item${c.items.length > 1 ? 's' : ''}</span></button>
+        ${cs.some((k) => k.tag.startsWith(c.tag + '/')) ? `<ul>${cs.filter((k) => k.tag.startsWith(c.tag + '/')).map((k) => `<li><button data-tag="${k.tag}">${k.name} (${k.items.length})</button></li>`).join('')}</ul>` : ''}
+      </div>`).join('')}</div>`;
+}
+function results(r) {
+  $('#main').innerHTML = `<div class="results"><p class="count">${r.results.length} result${r.results.length === 1 ? '' : 's'}</p>${
+    r.results.map((x) => `<button class="res" data-key="${x.item.key}">${S.fig(x.item)}<div><h3>${x.titleHTML}</h3><p class="by">${sub(x.item)}, ${S.esc(x.item.venue)}</p>${S.hitsHTML(x)}</div></button>`).join('')
+    || '<p class="none">No papers match. Try fewer words, or remove a #tag.</p>'}</div>`;
+}
+function tagrow(r) {
+  const list = r && r.suggest.length ? r.suggest.map((t) => `<button class="chip sug" data-sug="${t.tag}">#${t.tag} (${t.count})</button>`)
+    : S.allTags().filter((t) => !t.tag.startsWith('collection/')).map((t) => `<button class="chip" data-tag="${t.tag}">#${t.tag}</button>`);
+  $('#tagrow').innerHTML = list.join('');
+}
+function render() {
+  const v = q.value; $('#clear').hidden = !v;
+  if (v.trim()) { const r = S.search(v); results(r); tagrow(r); } else { home(); tagrow(); }
+  document.body.classList.toggle('open', !!sel);
+  if (sel) { $('#detail').innerHTML = S.detailHTML(S.byKey[sel]); S.bindDetail($('#detail'), S.byKey[sel], { changed: render, tag: goTag }); }
+}
+function goTag(t) { sel = null; q.value = '#' + t + ' '; render(); scrollTo(0, 0); }
+const close = () => { sel = null; render(); };
+
+q.oninput = render;
+$('#clear').onclick = () => { q.value = ''; render(); q.focus(); };
+$('#home').onclick = () => { q.value = ''; sel = null; render(); };
+$('#tagrow').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.sug) { q.value = S.applySuggest(q.value, b.dataset.sug); render(); q.focus(); } else goTag(b.dataset.tag); };
+$('#main').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.key) { sel = b.dataset.key; render(); $('#sheet').scrollTop = 0; } else if (b.dataset.tag) goTag(b.dataset.tag); };
+$('#scrim').onclick = close; $('.close').onclick = close;
+document.onkeydown = (e) => { if (e.key === 'Escape') close(); if (e.key === '/' && document.activeElement !== q && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); q.focus(); } };
+render();
+</script>
+</body>
+</html>

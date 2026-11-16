@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Bump when the schema changes: the index is then dropped and rebuilt from the folders.
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 
 const SCHEMA: &str = r#"
 DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS ids; DROP TABLE IF EXISTS tags;
@@ -19,6 +19,9 @@ DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sections; DROP TABLE IF EXISTS 
 CREATE TABLE items (
   id TEXT PRIMARY KEY, kind TEXT, title TEXT, norm_title TEXT, year INTEGER, authors TEXT,
   added TEXT, status TEXT, needs_review INTEGER,
+  cover TEXT,            -- [stacks] cover, else the first figure in content.md
+  cover_chosen INTEGER,  -- whether [stacks] cover is set
+  venue TEXT, lede TEXT, -- container title; first sentence of the abstract
   stamp TEXT  -- mtimes of meta.toml, notes.md, content.md when indexed
 );
 CREATE INDEX items_norm_title ON items(norm_title);
@@ -51,6 +54,15 @@ pub struct Hit {
     pub tags: Vec<String>,
     pub status: String,
     pub needs_review: bool,
+    /// Item-relative path of the cover figure: the chosen one, else the first in content.md.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(skip)]
+    pub cover_chosen: bool,
+    #[serde(skip)]
+    pub venue: Option<String>,
+    #[serde(skip)]
+    pub lede: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,8 +81,12 @@ pub struct Query {
     pub year_from: Option<i64>,
     pub year_to: Option<i64>,
     pub needs_review: bool,
+    /// Only items without a chosen cover figure (`[stacks] cover`).
+    pub no_cover: bool,
     /// Any of these conversion statuses.
     pub status: Vec<String>,
+    /// Strings put around matched terms in snippets (default `[` and `]`).
+    pub marks: Option<(String, String)>,
     /// 0 = no limit.
     pub limit: usize,
 }
@@ -137,8 +153,9 @@ impl Index {
         let tx = self.conn.unchecked_transaction()?;
         self.remove(&m.key)?;
         tx.execute(
-            "INSERT INTO items(id, kind, title, norm_title, year, authors, added, status, needs_review, stamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO items(id, kind, title, norm_title, year, authors, added, status, needs_review, stamp,
+                               cover, cover_chosen, venue, lede)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 m.key,
                 m.stacks.kind.as_str(),
@@ -150,6 +167,13 @@ impl Index {
                 m.stacks.conversion.status.as_str(),
                 m.stacks.needs_review,
                 stamp,
+                m.stacks.cover.clone().or_else(|| {
+                    let first = crate::outline::figures(content?).into_iter().next()?;
+                    Some(first.path)
+                }),
+                m.stacks.cover.is_some(),
+                m.container_title,
+                m.abstract_.as_deref().map(lede),
             ],
         )?;
         let mut ids: Vec<(&str, String)> = Vec::new();
@@ -272,15 +296,18 @@ impl Index {
     pub fn search(&self, q: &Query) -> Result<Vec<Hit>> {
         let mut sql = String::from(
             "SELECT i.id, i.title, i.authors, i.year, i.kind, i.status, i.needs_review,
-               (SELECT group_concat(tag, ' ') FROM tags t WHERE t.item_id = i.id)",
+               (SELECT group_concat(tag, ' ') FROM tags t WHERE t.item_id = i.id),
+               i.cover, i.cover_chosen, i.venue, i.lede",
         );
         let mut args: Vec<Value> = Vec::new();
         let text = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
         match text {
             Some(t) => {
                 // Columns: item_id, title, authors, abstract, tags, notes, content.
-                sql += ", snippet(fts, -1, '[', ']', '…', 16), bm25(fts, 0, 10, 5, 3, 3, 2, 1) AS score
+                sql += ", snippet(fts, -1, ?, ?, '…', 16), bm25(fts, 0, 10, 5, 3, 3, 2, 1) AS score
                          FROM fts JOIN items i ON i.id = fts.item_id WHERE fts MATCH ?";
+                let (open, close) = q.marks.clone().unwrap_or(("[".into(), "]".into()));
+                args.extend([open.into(), close.into()]);
                 args.push(if q.raw { t.into() } else { fts_quote(t) }.into());
             }
             None => sql += ", NULL, NULL FROM items i WHERE 1",
@@ -307,6 +334,9 @@ impl Index {
         }
         if q.needs_review {
             sql += " AND i.needs_review";
+        }
+        if q.no_cover {
+            sql += " AND NOT i.cover_chosen";
         }
         if !q.status.is_empty() {
             sql += &format!(" AND i.status IN ({})", vec!["?"; q.status.len()].join(","));
@@ -339,8 +369,12 @@ impl Index {
                         .get::<_, Option<String>>(7)?
                         .map(|t| t.split(' ').map(str::to_string).collect())
                         .unwrap_or_default(),
-                    snippet: r.get(8)?,
-                    score: r.get::<_, Option<f64>>(9)?.map(|s| -s),
+                    cover: r.get(8)?,
+                    cover_chosen: r.get::<_, Option<bool>>(9)?.unwrap_or(false),
+                    venue: r.get(10)?,
+                    lede: r.get(11)?,
+                    snippet: r.get(12)?,
+                    score: r.get::<_, Option<f64>>(13)?.map(|s| -s),
                 })
             })
             .map_err(bad_query)?;
@@ -351,6 +385,24 @@ impl Index {
         let mut st = self.conn.prepare(sql)?;
         let rows = st.query_map(args, |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The first sentence of an abstract, without markup, at most ~240 bytes.
+fn lede(abstract_: &str) -> String {
+    let text = crate::util::collapse_ws(&re!(r"<[^>]+>").replace_all(abstract_, " "));
+    let text = text
+        .trim_start_matches("Abstract")
+        .trim_start_matches([':', '.', ' ']);
+    let end = text
+        .char_indices()
+        .skip(40)
+        .find(|&(i, c)| matches!(c, '.' | '?' | '!') && text[i + 1..].starts_with(' '))
+        .map_or(text.len(), |(i, _)| i + 1);
+    let first = &text[..end];
+    match first.len() > 240 {
+        true => format!("{}…", crate::util::head(first, 240).trim_end()),
+        false => first.to_string(),
     }
 }
 

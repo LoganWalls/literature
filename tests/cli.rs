@@ -372,3 +372,182 @@ fn web_item_rename_export() {
     assert_eq!(csl[0]["id"], "lovelace2025frob");
     assert_eq!(csl[0]["author"][0]["family"], "Lovelace");
 }
+
+/// One HTTP/1.1 request to the web UI; returns (status, headers + body).
+fn http(addr: &str, method: &str, path: &str, json: Option<&str>) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+    let body = json.unwrap_or("");
+    let ctype = if json.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    write!(
+        conn,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{ctype}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).unwrap();
+    let status = out
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, out)
+}
+
+#[test]
+fn web_ui_api() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    ok(&lib, &["init", lib.to_str().unwrap()]);
+    std::fs::write(
+        lib.join("stacks.toml"),
+        "[converters]\npdf = [\"converters/fake.sh\"]\n\n[network]\nenabled = false\n\n[tools]\npdftotext = \"/nonexistent\"\npdfinfo = \"/nonexistent\"\n",
+    )
+    .unwrap();
+    let fake = lib.join("converters/fake.sh");
+    std::fs::write(&fake, FAKE_CONVERTER).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let pdf = dir.path().join("smith_2020_widgets.pdf");
+    std::fs::write(&pdf, PDF).unwrap();
+    let key = "smith2020widgets";
+    ok(
+        &lib,
+        &[
+            "add",
+            pdf.to_str().unwrap(),
+            "--key",
+            key,
+            "-t",
+            "status/to-read",
+            "-t",
+            "collection/gadgets/small",
+            "--wait",
+            "--timeout",
+            "60",
+        ],
+    );
+
+    // Cover: candidates come from `show`; only files inside the item can be chosen.
+    let show = ok(&lib, &["show", key]);
+    assert_eq!(show["figures"][0]["path"], "images/fig1.png", "{show}");
+    assert_eq!(show["cover"], Value::Null);
+    assert_eq!(ok(&lib, &["list", "--no-cover"])["count"], 1);
+    assert_eq!(
+        stacks(&lib, &["set", key, "cover", "../../stacks.toml"]).0,
+        3
+    );
+    ok(&lib, &["set", key, "cover", "images/fig1.png"]);
+    assert_eq!(ok(&lib, &["list", "--no-cover"])["count"], 0);
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_stacks"))
+        .arg("--library")
+        .arg(&lib)
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let mut line = String::new();
+    std::io::BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let hello: Value = serde_json::from_str(&line).expect("serve prints its address");
+    let addr = hello["serving"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .to_string();
+    let get = |path: &str| http(&addr, "GET", path, None);
+    let json = |text: &str| -> Value {
+        serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+
+    let (code, page) = get("/");
+    assert!(code == 200 && page.contains("<title>Stacks</title>"));
+
+    let home = json(&get("/api/home").1);
+    assert_eq!(home["to_read"][0]["key"], key, "{home}");
+    assert_eq!(
+        home["to_read"][0]["cover"],
+        format!("/files/{key}/images/fig1.png")
+    );
+    assert_eq!(home["collections"][0]["tag"], "collection/gadgets");
+    assert_eq!(home["collections"][1]["depth"], 1);
+    assert_eq!(home["collections"][0]["count"], 1);
+
+    // Full-text search as you type: prefix on the last word, passage with its section.
+    let found = json(&get("/api/search?q=rare+zorb").1);
+    assert_eq!(found["count"], 1, "{found}");
+    let passage = &found["items"][0]["passages"][0];
+    assert_eq!(passage["where"], "1 Introduction", "{found}");
+    assert!(
+        passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("\u{e000}Zorb\u{e001}lax"),
+        "{found}"
+    );
+    assert_eq!(
+        json(&get("/api/search?q=%23collection/gadgets").1)["count"],
+        1
+    );
+    assert_eq!(json(&get("/api/search?q=%23status/read").1)["count"], 0);
+
+    let content = json(&get(&format!("/api/items/{key}/content")).1);
+    let html = content["html"].as_str().unwrap();
+    assert!(
+        html.contains("id=\"s3\"")
+            && html.contains(&format!("src=\"/files/{key}/images/fig1.png\"")),
+        "{html}"
+    );
+
+    // Writes: JSON posts only.
+    let status = format!("/api/items/{key}/status");
+    let detail = json(&http(&addr, "POST", &status, Some(r#"{"status":"reading"}"#)).1);
+    assert_eq!(detail["status"], "reading");
+    assert_eq!(http(&addr, "POST", &status, None).0, 400);
+    http(
+        &addr,
+        "POST",
+        &format!("/api/items/{key}/tags"),
+        Some(r##"{"add":["#topic/widgets"],"remove":["collection/gadgets/small"]}"##),
+    );
+    let detail = json(
+        &http(
+            &addr,
+            "POST",
+            &format!("/api/items/{key}/notes"),
+            Some(r#"{"text":"**Good** paper."}"#),
+        )
+        .1,
+    );
+    assert!(detail["notes_html"]
+        .as_str()
+        .unwrap()
+        .contains("<strong>Good</strong>"));
+    assert_eq!(
+        detail["tags"],
+        serde_json::json!(["status/reading", "topic/widgets"])
+    );
+    assert_eq!(text(&lib, &["note", key]), "**Good** paper.\n");
+
+    // Files stay inside the item folder.
+    assert_eq!(get(&format!("/files/{key}/images/fig1.png")).0, 200);
+    assert_eq!(
+        get(&format!("/files/{key}/%2e%2e/%2e%2e/stacks.toml")).0,
+        404
+    );
+    assert_eq!(get("/files/..%2f..%2fstacks.toml/x").0, 404);
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}

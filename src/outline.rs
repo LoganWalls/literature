@@ -168,3 +168,54 @@ mod tests {
         assert_eq!(section_number("2"), None);
     }
 }
+
+/// An image referenced from content.md.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Figure {
+    /// Item-relative path (`images/fig3.png`).
+    pub path: String,
+    /// The image's alt text, or a "Figure N ..." line right after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Heading of the section the image is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+/// Local images in content.md, in document order (each path once).
+pub fn figures(text: &str) -> Vec<Figure> {
+    let sections = outline(text);
+    let mut out: Vec<Figure> = Vec::new();
+    let caption_line = re!(r"(?i)^[*_>\s]*(fig(ure)?s?\.?|plate|scheme)\s*\d");
+    for m in re!(r"!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?[^)]*\)").captures_iter(text) {
+        let path = m[2].trim_start_matches("./").to_string();
+        if path.contains("://")
+            || path.starts_with(['/', '#'])
+            || out.iter().any(|f| f.path == path)
+        {
+            continue;
+        }
+        let whole = m.get(0).unwrap();
+        let after = text[whole.end()..]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(2)
+            .find(|l| caption_line.is_match(l));
+        let alt = m[1].trim();
+        let caption = after
+            .or((alt.split_whitespace().count() > 2).then_some(alt))
+            .map(|c| crate::util::head(c.trim_matches(['*', '_', '>', ' ']), 400).to_string());
+        let section = sections
+            .iter()
+            .rev()
+            .find(|s| s.span.start <= whole.start())
+            .map(|s| s.heading.clone());
+        out.push(Figure {
+            path,
+            caption,
+            section,
+        });
+    }
+    out
+}

@@ -63,6 +63,10 @@ pub struct Stacks {
     /// True when the metadata was guessed and should be checked.
     #[serde(default)]
     pub needs_review: bool,
+    /// Item-relative path of the figure that best shows the item's central idea or finding;
+    /// the web UI uses it as the item's cover. Unset: the first figure in content.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
     #[serde(default)]
     pub conversion: Conversion,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

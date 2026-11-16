@@ -1,0 +1,377 @@
+// stacks web UI. No build step: plain DOM against the JSON API in src/web.rs.
+// Routes live in the hash: #/ (home), #/?q=... (search), #/read/<key>?s=<section>&hl=<terms>
+// (reader); &item=<key> on any of them opens the detail sheet.
+'use strict';
+
+const $ = (s, root = document) => root.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// The server wraps matched terms in private-use characters.
+const marked = (s) => esc(s).replace(/\uE000/g, '<mark>').replace(/\uE001/g, '</mark>');
+const KIND = { web: 'Web page', post: 'Post', other: 'Other' };
+const STATUS = [['to-read', 'To read'], ['reading', 'Reading'], ['read', 'Read']];
+const KATEX = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min';
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status})`);
+  return data;
+}
+
+// ---------- routing ----------
+function route() {
+  const [path, qs = ''] = location.hash.replace(/^#\/?/, '').split('?');
+  const p = new URLSearchParams(qs);
+  const read = path.startsWith('read/') ? decodeURIComponent(path.slice(5)) : null;
+  return { read, q: p.get('q') || '', item: p.get('item'), s: p.get('s'), hl: p.get('hl') };
+}
+function href(r) {
+  const p = new URLSearchParams();
+  for (const k of ['q', 'item', 's', 'hl']) if (r[k]) p.set(k, r[k]);
+  const qs = p.toString();
+  return '#/' + (r.read ? 'read/' + encodeURIComponent(r.read) : '') + (qs ? '?' + qs : '');
+}
+function go(r, replace) {
+  if (replace) { history.replaceState(null, '', href(r)); render(); } else if (location.hash !== href(r)) location.hash = href(r); else render();
+}
+const withItem = (key) => href({ ...route(), item: key });
+const tagHref = (tag) => href({ q: '#' + tag + ' ' });
+
+// ---------- state ----------
+const q = $('#q'), main = $('#main');
+let home = null;        // last /api/home response (also the tag list for suggestions)
+let shown = null;       // what #main shows: 'home', 'q:<query>' or 'read:<key>'
+let seq = 0;            // drops responses that arrive after a newer request
+let sheetKey = null, sheetSeq = 0, detail = null;
+let pushedSheet = false; // the sheet was opened by a navigation we can go back from
+let lastList = '';      // the search to return to from the reader
+
+async function loadHome(force) {
+  if (!home || force) {
+    home = await api('/api/home');
+    $('#alltags').innerHTML = home.tags.map((t) => `<option value="${esc(t.tag)}">`).join('');
+  }
+  return home;
+}
+
+async function render() {
+  const r = route();
+  if (document.activeElement !== q && q.value !== r.q) q.value = r.q;
+  $('#clear').hidden = !q.value;
+  const want = r.read ? 'read:' + r.read : r.q.trim() ? 'q:' + r.q : 'home';
+  if (want !== shown) {
+    shown = want;
+    const mine = ++seq;
+    try {
+      if (r.read) await showReader(r, mine);
+      else if (r.q.trim()) await showSearch(r.q, mine);
+      else await showHome(mine);
+    } catch (e) {
+      if (mine === seq) main.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+  } else if (r.read) aim(r);
+  if (!r.read) lastList = r.q;
+  tagRow();
+  showSheet(r.item);
+}
+const refresh = () => { shown = null; return render(); };
+
+// ---------- shared pieces ----------
+function fig(c) {
+  return c.cover
+    ? `<div class="fig"><img src="${esc(c.cover)}" alt="" loading="lazy"></div>`
+    : `<div class="fig fig-text"><p>${esc(c.lede || c.title)}</p></div>`;
+}
+const byline = (c) =>
+  (KIND[c.kind] ? `<span class="kind">${KIND[c.kind]}</span>` : '') +
+  esc([c.authors, c.year].filter(Boolean).join(', ')) +
+  (c.converting ? ' <span class="busy">· converting</span>' : '');
+const plate = (c) => `<a class="plate" href="${withItem(c.key)}" aria-current="${sheetKey === c.key}" data-key="${esc(c.key)}">${fig(c)}<h3>${esc(c.title)}</h3><p>${byline(c)}</p></a>`;
+const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+// ---------- home ----------
+async function showHome(mine) {
+  const h = await loadHome(true);
+  if (mine !== seq) return;
+  document.title = 'Stacks';
+  if (!h.total) {
+    main.innerHTML = `<p class="none">Your library is empty. Add a paper from a terminal with <code>stacks add &lt;doi | arXiv id | URL | file&gt;</code>.</p>`;
+    return;
+  }
+  const tops = h.collections.filter((c) => !c.depth);
+  const kids = (c) => h.collections.filter((k) => k.tag.startsWith(c.tag + '/'));
+  const nowClass = h.reading.length === 1 ? 'now few single' : h.reading.length < 3 ? 'now few' : 'now';
+  main.innerHTML = `
+    <h2 class="sec">Reading <small>${h.reading.length}</small></h2>
+    ${h.reading.length ? `<div class="${nowClass}">${h.reading.map(plate).join('')}</div>` : '<p class="none">Nothing in progress. Open a paper and mark it Reading to keep it here.</p>'}
+    <h2 class="sec">To read <small>${h.to_read.length}</small></h2>
+    ${h.to_read.length ? `<div class="queue">${h.to_read.map(plate).join('')}</div>` : '<p class="none">Your to-read list is empty.</p>'}
+    <h2 class="sec">Collections <small>${tops.length}</small></h2>
+    ${tops.length ? `<div class="colls">${tops.map((c) => `
+      <div class="coll"><a class="coll-open" href="${tagHref(c.tag)}">
+        <div class="fan">${c.covers.map((src) => `<div class="fig"><img src="${esc(src)}" alt="" loading="lazy"></div>`).join('')}</div>
+        <h3>${esc(c.name)}</h3><span class="n">${plural(c.count, 'item')}</span></a>
+        ${kids(c).length ? `<ul>${kids(c).map((k) => `<li><a href="${tagHref(k.tag)}">${esc(k.name)} (${k.count})</a></li>`).join('')}</ul>` : ''}
+      </div>`).join('')}</div>` : `<p class="none">No collections yet. Tag items <code>${esc(h.collections_prefix)}/&lt;name&gt;</code> to group them here.</p>`}
+    <a class="all" href="${href({ q: '*' })}">Browse all ${plural(h.total, 'item')}</a>`;
+}
+
+// ---------- search ----------
+const words = (query) => query.split(/\s+/).filter((t) => t && t[0] !== '#' && t !== '*').map((t) => t.replace(/["*]/g, '')).join(' ');
+
+async function showSearch(query, mine) {
+  const r = await api('/api/search?q=' + encodeURIComponent(query));
+  if (mine !== seq) return;
+  document.title = 'Search · Stacks';
+  const hl = words(query);
+  const hit = (c, p) => {
+    const inner = `<span class="hit-where">${esc(p.where)}</span> ${marked(p.text)}`;
+    return p.section ? `<a class="hit" href="${href({ read: c.key, s: p.section, hl })}">${inner}</a>` : `<span class="hit">${inner}</span>`;
+  };
+  main.innerHTML = `<div class="results"><p class="count">${plural(r.count, 'result')}</p>${
+    r.items.map((c) => `<div class="res">
+      <a href="${withItem(c.key)}" tabindex="-1" aria-hidden="true">${fig(c)}</a>
+      <div><h3><a href="${withItem(c.key)}">${c.title_marked ? marked(c.title_marked) : esc(c.title)}</a></h3>
+      <p class="by">${byline(c)}${c.venue ? ', ' + esc(c.venue) : ''}</p>
+      ${(c.passages || []).map((p) => hit(c, p)).join('')}</div></div>`).join('')
+    || '<p class="none">Nothing matches. Try fewer words, or remove a #tag.</p>'}</div>`;
+}
+
+// The row under the search box: tag suggestions while typing a #tag, otherwise the tags.
+function tagRow() {
+  const row = $('#tagrow');
+  if (route().read || !home) { row.innerHTML = ''; return; }
+  const last = q.value.split(/\s/).pop();
+  if (last[0] === '#' && document.activeElement === q) {
+    const part = last.slice(1).toLowerCase();
+    const match = (t) => t !== part && (t.startsWith(part) || t.includes('/' + part));
+    row.innerHTML = home.tags.filter((t) => match(t.tag.toLowerCase())).slice(0, 12)
+      .map((t) => `<button class="chip sug" data-sug="${esc(t.tag)}">#${esc(t.tag)} (${t.count})</button>`).join('');
+  } else {
+    const skip = new RegExp(`^(status|${home.collections_prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`);
+    row.innerHTML = home.tags.filter((t) => !skip.test(t.tag)).map((t) => `<a class="chip" href="${tagHref(t.tag)}">#${esc(t.tag)}</a>`).join('');
+  }
+}
+
+// ---------- detail sheet ----------
+async function showSheet(key) {
+  const sheet = $('#sheet');
+  document.body.classList.toggle('open', !!key);
+  sheet.inert = !key;
+  document.querySelectorAll('.plate').forEach((p) => p.setAttribute('aria-current', p.dataset.key === key));
+  if (!key) { sheetKey = null; return; }
+  if (key === sheetKey) return;
+  sheetKey = key;
+  const mine = ++sheetSeq;
+  $('#detail').innerHTML = '';
+  sheet.scrollTop = 0;
+  try {
+    const d = await api('/api/items/' + encodeURIComponent(key));
+    if (mine === sheetSeq) drawDetail(d);
+  } catch (e) {
+    if (mine === sheetSeq) $('#detail').innerHTML = `<div class="d-nofig"></div><p class="error">${esc(e.message)}</p>`;
+  }
+}
+
+function drawDetail(d) {
+  detail = d;
+  const cite = [d.venue, d.volume && (d.issue ? `${d.volume}(${d.issue})` : d.volume), d.pages, d.year].filter(Boolean).join(', ');
+  const row = (k, v) => (v ? `<div><dt>${k}</dt><dd>${v}</dd></div>` : '');
+  const link = (url, text) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>`;
+  const conv = d.conversion.status;
+  const wait = { pending: 'Waiting to be converted', running: 'Converting now', failed: 'Conversion failed', none: 'No readable text' }[conv] || 'No readable text';
+  const tags = d.tags.filter((t) => !t.startsWith('status/'));
+  $('#detail').innerHTML = `
+    ${d.cover ? `<figure class="d-fig"><div class="fig"><img src="${esc(d.cover.src)}" alt=""></div>${d.cover.caption ? `<figcaption>${esc(d.cover.caption)}</figcaption>` : ''}</figure>` : '<div class="d-nofig"></div>'}
+    <header class="d-head">
+      <h2 class="d-title">${esc(d.title)}</h2>
+      <p class="d-authors">${esc(d.authors.join(', '))}</p>
+      <p class="d-cite">${KIND[d.kind] ? `<span class="kind">${KIND[d.kind]}</span>` : ''}${esc(cite)}</p>
+    </header>
+    ${d.needs_review ? '<p class="d-note">These details were guessed from the file and may be wrong.</p>' : ''}
+    <div class="d-controls">
+      <div class="d-status" role="group" aria-label="Reading status">${STATUS.map(([s, l]) => `<button type="button" data-status="${s}" aria-pressed="${d.status === s}">${l}</button>`).join('')}</div>
+      <div class="d-actions">
+        ${d.has_content ? `<a class="btn primary" href="${href({ read: d.key })}">Read</a>` : `<span class="d-wait">${wait}</span>`}
+        ${d.original ? `<a class="btn" href="${esc(d.original.url)}" target="_blank" rel="noopener">Open ${esc(d.original.label)}</a>` : ''}
+      </div>
+    </div>
+    ${d.abstract ? `<section class="d-sec"><h3>Abstract</h3><p>${esc(d.abstract)}</p></section>` : ''}
+    <section class="d-sec d-notes"><div class="d-sec-head"><h3>Notes</h3><button type="button" class="d-edit">${d.notes.trim() ? 'Edit' : 'Write a note'}</button></div>
+      <div class="d-notes-body">${d.notes.trim() ? d.notes_html : '<p class="d-empty">No notes yet.</p>'}</div></section>
+    <section class="d-sec"><h3>Tags</h3><div class="d-taglist">
+      ${tags.map((t) => `<span class="tag"><a href="${tagHref(t)}">${esc(t)}</a><button type="button" data-untag="${esc(t)}" aria-label="Remove tag ${esc(t)}">×</button></span>`).join('')}
+      <input class="tag-add" placeholder="Add tag" aria-label="Add tag" list="alltags" autocapitalize="off" spellcheck="false"></div></section>
+    <section class="d-sec d-pub"><h3>Publication</h3><dl>
+      ${row('Published in', esc(d.venue))}${row('Volume', esc(d.volume))}${row('Issue', esc(d.issue))}${row('Pages', esc(d.pages))}
+      ${row('Date', esc(d.date))}${row('Publisher', esc(d.publisher))}${row('Type', esc(d.type))}
+      ${row('DOI', d.doi && link('https://doi.org/' + d.doi, d.doi))}${row('arXiv', d.arxiv && link('https://arxiv.org/abs/' + d.arxiv, d.arxiv))}
+      ${row('Link', d.url && link(d.url, d.url.replace(/^https?:\/\/(www\.)?/, '')))}
+      ${row('Citekey', `<code>${esc(d.key)}</code>`)}${row('Added', esc((d.added || '').slice(0, 10)))}
+      ${row('Files', d.files.map((f) => link(f.url, f.path)).join(', '))}
+    </dl></section>`;
+}
+
+// A change made in the sheet: post it, redraw the sheet, refresh what is behind it.
+async function change(action, body) {
+  try {
+    drawDetail(await api(`/api/items/${encodeURIComponent(detail.key)}/${action}`, body));
+    if (!route().read) { home = null; refresh(); }
+  } catch (e) {
+    // Keep what the user typed; say what went wrong at the top of the sheet.
+    $('#d-err')?.remove();
+    $('#detail').insertAdjacentHTML('afterbegin', `<p class="error" id="d-err" role="alert">${esc(e.message)}</p>`);
+    $('#sheet').scrollTop = 0;
+  }
+}
+
+$('#detail').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || !detail) return;
+  if (b.dataset.status) change('status', { status: b.getAttribute('aria-pressed') === 'true' ? null : b.dataset.status });
+  else if (b.dataset.untag) change('tags', { remove: [b.dataset.untag] });
+  else if (b.classList.contains('d-edit')) {
+    b.hidden = true;
+    $('.d-notes-body').outerHTML = `<div><textarea class="d-notes-edit" aria-label="Notes (markdown)">${esc(detail.notes)}</textarea>
+      <div class="d-notes-btns"><button type="button" class="btn primary d-save">Save note</button><button type="button" class="btn quiet d-cancel">Cancel</button></div></div>`;
+    $('.d-notes-edit').focus();
+  } else if (b.classList.contains('d-save')) change('notes', { text: $('.d-notes-edit').value });
+  else if (b.classList.contains('d-cancel')) drawDetail(detail);
+});
+$('#detail').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.classList.contains('tag-add') && e.target.value.trim()) change('tags', { add: [e.target.value.trim()] });
+  if (e.key === 's' && (e.metaKey || e.ctrlKey) && e.target.classList.contains('d-notes-edit')) { e.preventDefault(); change('notes', { text: e.target.value }); }
+});
+
+function closeSheet() {
+  if (!route().item) return;
+  if (pushedSheet) { pushedSheet = false; history.back(); } else go({ ...route(), item: null }, true);
+}
+$('#scrim').onclick = closeSheet;
+$('.close').onclick = closeSheet;
+
+// ---------- reader ----------
+async function showReader(r, mine) {
+  main.innerHTML = '';
+  let doc;
+  try { doc = await api(`/api/items/${encodeURIComponent(r.read)}/content`); } catch (e) {
+    if (mine === seq) main.innerHTML = `<div class="readbar"><a class="btn quiet" href="${href({ q: lastList })}">Back</a></div><p class="error">${esc(e.message)}</p>`;
+    return;
+  }
+  if (mine !== seq) return;
+  document.title = doc.title + ' · Stacks';
+  main.innerHTML = `
+    <div class="readbar"><a class="btn quiet" href="${href({ q: lastList })}">Back</a><button type="button" class="btn quiet" id="toc-btn" aria-expanded="false">Contents</button>
+      <span class="grow"></span><a class="btn quiet" id="details" href="#">Details</a></div>
+    <div class="read-layout">
+      <nav class="toc" aria-label="Contents">${doc.outline.map((s) => `<button type="button" class="l${s.level}" data-ord="${s.ord}">${esc(s.heading)}</button>`).join('')}</nav>
+      <article class="reader">${doc.html}</article>
+    </div>`;
+  const art = $('.reader');
+  art.querySelectorAll('table').forEach((t) => { const w = document.createElement('div'); w.className = 'table-wrap'; t.replaceWith(w); w.append(t); });
+  art.querySelectorAll('a[href^="http"]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+  if (r.hl) highlight(art, r.hl);
+  aim(r);
+  // Typesetting changes line heights, so find the target again afterwards.
+  typeset(art)?.then(() => { if (mine === seq && r.s) aim(r); });
+}
+
+// Scroll the reader to the requested section, then to the first match in or after it.
+function aim(r) {
+  const art = $('.reader');
+  if (!art) return;
+  $('#details').href = withItem(r.read);
+  const head = r.s && document.getElementById('s' + r.s);
+  if (!head) { if (!r.item) scrollTo(0, 0); return; }
+  const hit = [...art.querySelectorAll('mark')].find((m) => head.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
+  (hit || head).scrollIntoView({ block: hit ? 'center' : 'start' });
+}
+
+function highlight(root, terms) {
+  const alts = terms.split(/\s+/).filter(Boolean).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!alts.length) return;
+  const re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alts.join('|')})`, 'giu');
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement.closest('.math, script, style') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  let left = 400;
+  for (const node of nodes) {
+    if (left <= 0) break;
+    const text = node.nodeValue;
+    re.lastIndex = 0;
+    let m, at = 0;
+    const parts = [];
+    while ((m = re.exec(text)) && left > 0) {
+      const mk = document.createElement('mark');
+      mk.textContent = m[0];
+      parts.push(text.slice(at, m.index), mk);
+      at = m.index + m[0].length;
+      left--;
+    }
+    if (parts.length) node.replaceWith(...parts, text.slice(at));
+  }
+}
+
+// Math arrives as TeX in span.math; KaTeX is fetched only for documents that need it.
+let katexReady;
+function typeset(root) {
+  const spans = root.querySelectorAll('.math');
+  if (!spans.length) return;
+  katexReady ||= new Promise((ok, fail) => {
+    document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: KATEX + '.css' }));
+    document.head.append(Object.assign(document.createElement('script'), { src: KATEX + '.js', onload: ok, onerror: fail }));
+  });
+  return katexReady.then(() => spans.forEach((el) => {
+    try { window.katex.render(el.textContent, el, { displayMode: el.classList.contains('math-display'), throwOnError: false }); } catch { /* leave the TeX */ }
+  })).catch(() => { katexReady = null; });
+}
+
+main.addEventListener('click', (e) => {
+  const ord = e.target.closest('.toc button')?.dataset.ord;
+  if (ord) {
+    document.getElementById('s' + ord)?.scrollIntoView({ block: 'start' });
+    $('.toc').classList.remove('show');
+    $('#toc-btn').setAttribute('aria-expanded', 'false');
+  } else if (e.target.closest('#toc-btn')) {
+    const open = $('.toc').classList.toggle('show');
+    $('#toc-btn').setAttribute('aria-expanded', open);
+  }
+  // In-document links (footnotes) must not replace the route in the hash.
+  const a = e.target.closest('.reader a[href^="#"]');
+  if (a) { e.preventDefault(); document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.scrollIntoView({ block: 'center' }); }
+});
+
+// ---------- events ----------
+let typing;
+q.addEventListener('input', () => {
+  $('#clear').hidden = !q.value;
+  tagRow();
+  clearTimeout(typing);
+  typing = setTimeout(() => go({ q: q.value }, !route().read), 120);
+});
+q.addEventListener('focus', tagRow);
+q.addEventListener('blur', () => setTimeout(tagRow, 150));
+$('#clear').onclick = () => { q.value = ''; go({}); q.focus(); };
+$('#tagrow').addEventListener('click', (e) => {
+  const sug = e.target.closest('[data-sug]')?.dataset.sug;
+  if (!sug) return;
+  q.value = q.value.replace(/\S*$/, '#' + sug + ' ');
+  q.focus();
+  go({ q: q.value }, true);
+});
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[href^="#/"]');
+  if (!a) return;
+  const next = new URLSearchParams(a.getAttribute('href').split('?')[1] || '').get('item');
+  pushedSheet = !!next && !route().item;
+  if (a.matches('.chip, .tag a, .coll a')) { q.value = ''; scrollTo(0, 0); }
+});
+document.addEventListener('keydown', (e) => {
+  const field = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
+  if (e.key === 'Escape') { if (field) document.activeElement.blur(); else closeSheet(); }
+  if (e.key === '/' && !field) { e.preventDefault(); q.focus(); q.select(); }
+});
+addEventListener('hashchange', render);
+loadHome().catch(() => {}).finally(render);

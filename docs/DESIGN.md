@@ -22,7 +22,7 @@ A local, single-user literature manager. Primarily academic papers, plus small a
 | Reading | `show` gives metadata + heading outline with token counts; `read` returns whole doc or chosen sections. |
 | Library | One library root, git-friendly (text files diff cleanly, index gitignored). Git is user-managed. |
 | Import | None in v1. |
-| Web UI | Undecided; keep core as a library crate with a clean API. |
+| Web UI | `stacks serve`: a small HTTP server in the binary (JSON API + embedded page, no build step). No login; meant for localhost or a private network. See "Web UI". |
 
 ## Library layout
 
@@ -77,6 +77,7 @@ added = "2026-11-15T10:12:00Z"
 source = "https://arxiv.org/abs/1706.03762"   # what was passed to `add`
 arxiv = "1706.03762"
 needs_review = false             # true when metadata was guessed (e.g. local PDF with no identifier)
+cover = "images/fig1.png"        # optional: the figure shown as the item's cover in the web UI
 
 [stacks.conversion]
 status = "done"                  # none | pending | running | done | failed  (pending = queued)
@@ -155,6 +156,42 @@ Outlines are computed from `content.md` on demand (cheap), not stored.
 
 Freshness: every command does a cheap mtime scan of `items/*/{meta.toml,notes.md,content.md}` and reindexes changed items. `stacks reindex` rebuilds from scratch.
 
+## Web UI (`stacks serve`)
+
+`src/web.rs` serves three embedded files (`assets/web/{index.html,app.js,style.css}`; set
+`STACKS_WEB_DIR` to serve them from disk while developing) and a JSON API. `tiny_http` with a few
+worker threads, each with its own `Library` handle; each syncs the index from disk at most every
+2 s, so edits by the CLI or agents show up without a restart.
+
+| Route | |
+|---|---|
+| `GET /api/home` | reading, to-read, collections (with counts and up to 3 covers), all tags |
+| `GET /api/search?q=` | free text + inline `#tags`; per item up to 3 passages with their section |
+| `GET /api/items/<key>` | details: CSL fields, abstract, notes (raw + HTML), cover, files |
+| `GET /api/items/<key>/content` | `content.md` as sanitized HTML + outline |
+| `POST /api/items/<key>/{status,tags,notes}` | the only writes; each returns the new details |
+| `GET /files/<key>/<path>` | a file in the item folder (images, the original) |
+
+- **Home** is driven by tags: `status/reading`, `status/to-read`, and collections = tags under
+  `[web] collections` (default `collection`), nested by `/`.
+- **Cover**: `[stacks] cover` in `meta.toml` (an item-relative image path), chosen by an agent
+  (`stacks set <key> cover <path>`; `show` lists `figures` with captions; `list --no-cover`
+  finds items without one). Unset falls back to the first figure in `content.md`. The index
+  stores the effective cover, the venue and the abstract's first sentence so lists need no
+  file reads.
+- **Search** is FTS5 with the last word as a prefix while typing. Passages are cut in Rust from
+  the abstract, notes and `content.md` around the query terms (preferring spots where several
+  terms are close together) and labelled with their outline section; the FTS snippet is the
+  fallback for stem-only matches. A passage links to the reader at that section.
+- **Reader**: `content.md` rendered with `pulldown-cmark`, sanitized with `ammonia` (converted
+  web pages are untrusted), headings get `id="s<outline ordinal>"`, math is typeset in the
+  browser with KaTeX.
+- **Safety without a login**: binds to 127.0.0.1 unless configured; writes must be
+  `application/json` posts (so other sites cannot forge them without a CORS preflight, which is
+  not answered); file paths are confined to the item folder; saved HTML and SVG are served with
+  `Content-Security-Policy: sandbox`.
+- Not in the UI (CLI only): adding items, editing metadata, choosing the cover.
+
 ## CLI surface
 
 Output is JSON, except `read`, `note`, `path`, `export` and `guide`, which print text. Errors are JSON on stderr (`{"error": {"code": ..., "message": ...}}`) with exit codes 2 invalid_input, 3 not_found, 4 conflict, 5 not_ready, 1 otherwise.
@@ -163,7 +200,7 @@ Output is JSON, except `read`, `note`, `path`, `export` and `guide`, which print
 stacks init [path]
 stacks add <doi|arxiv|url|file> [--tag t]... [--wait [--timeout s]] [--no-convert] [--key k] [--file f]
 stacks attach <key> <file|url> [--label l] [--primary] [--wait]
-stacks search [query] [--tag t] [--not-tag t] [--kind k] [--year 2020..2024] [--status s] [--needs-review] [--raw] [--limit n]
+stacks search [query] [--tag t] [--not-tag t] [--kind k] [--year 2020..2024] [--status s] [--needs-review] [--no-cover] [--raw] [--limit n]
 stacks list   (search with no query)
 stacks show <key>                         # metadata, tags, files, conversion status, outline w/ token counts
 stacks read <key> [--section 3.2|#5|Heading]... [--heading text] [--range a..b] [--lines a..b] [--frontmatter]
@@ -176,6 +213,7 @@ stacks rm <key>...                        # move to .stacks/trash
 stacks export [keys...] [--tag t] [--kind k] [--format bibtex|csl-json] [-o file]
 stacks jobs / stacks worker [--exit-when-idle] / stacks reconvert <keys|--all|--failed> [--wait]
 stacks reindex / stacks doctor / stacks guide
+stacks serve [--bind addr]                # web UI; default [web] bind = 127.0.0.1:7878
 ```
 
 Agent docs: ship `AGENTS.md` / a Claude Code skill describing common workflows (add → wait → read outline → read sections → write notes → tag).
@@ -198,7 +236,7 @@ One crate, `stacks` (library + binary):
 5. **M4 web items** — `monolith` snapshot, Defuddle adapter, saved-HTML ingest for login-walled pages.
 6. **M5 output** — `export` BibTeX/CSL-JSON, `rename`, agent skill/AGENTS.md.
 
-Later: MCP server, web UI (+ clipper ingest endpoint and clipper fork), embeddings/semantic search, VLM figure descriptions, Zotero/BibTeX import.
+Later: MCP server, clipper ingest endpoint and clipper fork, embeddings/semantic search, VLM figure descriptions, Zotero/BibTeX import.
 
 ## Implementation status (2026-11-15)
 

@@ -29,11 +29,26 @@ stacks add https://example.com/some/post -t topic/ai     # web page: monolith sn
 stacks add https://x.com/user/status/1 --file saved.html # login-walled page saved from the browser
 stacks export -t project/thesis -o refs.bib              # or --format csl-json
 stacks rename clark2026why clark2026ai
+stacks set clark2026why cover images/fig2.png   # the figure shown as the item's cover in the web UI
+stacks serve                                # web UI at http://127.0.0.1:7878
 stacks jobs                                 # pending/running/failed conversions
 stacks reconvert --failed / stacks reindex
 ```
 
 Each item: `items/<citekey>/{meta.toml, original.pdf|original.html, source/, content.md, images/, notes.md, versions/}`.
+
+## Web UI
+
+`stacks serve` opens the library in a browser: what you are reading, your to-read list and your
+collections (tags under `collection/`), each item shown with its cover figure. Selecting an item
+shows its abstract, notes and publication details, and lets you change its reading status, tags
+and notes. Search covers the full text as you type, shows the matching passages, and accepts
+`#tags` inline; a passage opens the built-in reader at that spot.
+
+The UI has no login. It listens on `127.0.0.1:7878` by default; to use it from your phone, set
+`[web] bind = "0.0.0.0:7878"` in `stacks.toml` (or pass `--bind`) on a network you trust, such as
+Tailscale. The page loads its font and math typesetting (KaTeX) from public CDNs and falls back
+to system fonts and plain TeX without them.
 
 ## Agents
 

@@ -16,6 +16,26 @@ pub struct Config {
     pub converters: Converters,
     pub network: Network,
     pub tools: Tools,
+    pub web: Web,
+}
+
+/// `stacks serve`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Web {
+    /// Address to listen on. There is no login: only bind to networks you trust.
+    pub bind: String,
+    /// Tags under this prefix are shown as collections (`collection/ethics/...`).
+    pub collections: String,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Web {
+            bind: "127.0.0.1:7878".into(),
+            collections: "collection".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

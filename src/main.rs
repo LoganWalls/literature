@@ -78,7 +78,8 @@ enum Cmd {
         set: Option<String>,
     },
     /// Set a metadata field: title, author ("Family, Given; ..."), issued (YYYY[-MM[-DD]]),
-    /// container-title, DOI, type, kind, needs_review, arxiv, or any other CSL field
+    /// container-title, DOI, type, kind, needs_review, arxiv, cover (a figure path from `show`),
+    /// or any other CSL field
     Set {
         key: String,
         field: String,
@@ -133,6 +134,12 @@ enum Cmd {
     },
     /// Rebuild the index from the item folders
     Reindex,
+    /// Serve the web UI (no login: bind only to networks you trust)
+    Serve {
+        /// Address to listen on (default: [web] bind in stacks.toml, 127.0.0.1:7878)
+        #[arg(long)]
+        bind: Option<String>,
+    },
     /// Check converters, tools and library consistency
     Doctor,
 }
@@ -180,6 +187,9 @@ struct SearchArgs {
     /// Only items whose metadata needs review
     #[arg(long)]
     needs_review: bool,
+    /// Only items with no chosen cover figure (see `stacks set <key> cover`)
+    #[arg(long)]
+    no_cover: bool,
     /// Conversion status: none | pending | running | done | failed
     #[arg(long)]
     status: Option<String>,
@@ -344,6 +354,8 @@ fn run(cli: Cli) -> Result<()> {
                 year_from: year_from.map(|y| y as i64),
                 year_to: year_to.map(|y| y as i64),
                 needs_review: s.needs_review,
+                no_cover: s.no_cover,
+                marks: None,
                 status: s.status.into_iter().collect(),
                 limit: s.limit,
             };
@@ -561,6 +573,12 @@ fn run(cli: Cli) -> Result<()> {
             print_json(results);
         }
 
+        Cmd::Serve { bind } => {
+            let lib = open()?;
+            let addr = bind.unwrap_or_else(|| lib.config.web.bind.clone());
+            drop(lib);
+            stacks::web::serve(&root, &addr)?;
+        }
         Cmd::Reindex => {
             let lib = Library::open(&root)?;
             let report = ops::reindex(&lib)?;

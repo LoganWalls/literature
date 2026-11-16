@@ -55,6 +55,22 @@ stacks tag add <key> status/read
   - `stacks set <key> issued 2019-05`
   - `stacks set <key> needs_review false`
 
+## Cover figures
+
+The web UI (`stacks serve`) shows one figure per item as its cover. Choose it once an item has
+converted: pick the figure that is most central to the paper's main idea or finding (the model
+diagram, the key result plot), not simply the first one.
+
+```sh
+stacks list --no-cover                # items that still need a cover chosen
+stacks show <key>                     # "figures": each image's path, caption and section
+stacks set <key> cover images/fig3.png
+```
+
+Judge from the captions and the sections the figures are in, and look at the image files
+(`stacks path <key> dir`) when captions are not enough. Items without a chosen cover show their
+first figure. If no figure represents the item, leave the cover unset.
+
 ## Web pages and social posts
 
 - `stacks add <url>` on a non-paper page creates a `web` item, or a `post` item for social media.
@@ -83,6 +99,8 @@ Search covers title, authors, abstract, tags, notes and the converted full text.
 
 - **Tags** use `/` for hierarchy and contain no spaces or commas.
   - Reading status: `status/to-read`, `status/reading`, `status/read`
+  - Collections shown on the web UI's home screen: `collection/<name>/...` (nesting allowed;
+    the prefix is `[web] collections` in `stacks.toml`)
   - Projects: `project/<name>/...`
   - Topics: `topic/...`
 - **Notes** live in `notes.md`, one free-form markdown file per item. Prefer `--append` so you
@@ -118,3 +136,4 @@ stacks rename <key> <new-key>                        # change a citekey (renames
 - `stacks doctor` checks converters, tools and library consistency.
 - `stacks reindex` rebuilds the SQLite index from the item folders.
 - `stacks jobs`, `stacks worker` and `stacks reconvert --failed` manage the conversion queue.
+- `stacks serve` runs the web UI for the human user (default http://127.0.0.1:7878).
