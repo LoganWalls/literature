@@ -340,8 +340,87 @@ main.addEventListener('click', (e) => {
   }
   // In-document links (footnotes) must not replace the route in the hash.
   const a = e.target.closest('.reader a[href^="#"]');
-  if (a) { e.preventDefault(); document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.scrollIntoView({ block: 'center' }); }
+  if (a) {
+    e.preventDefault();
+    // Without hover, the first tap shows the reference and the second jumps to it.
+    if (!canHover.matches && citeFor !== a && showCite(a)) return;
+    hideCite();
+    document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.scrollIntoView({ block: 'center' });
+  }
 });
+
+// ---------- reference popover ----------
+// Hovering or focusing a reference link shows the entry it points to.
+const canHover = matchMedia('(hover: hover)');
+const cite = Object.assign(document.createElement('div'), { id: 'cite', hidden: true });
+cite.setAttribute('role', 'tooltip');
+document.body.append(cite);
+let citeFor = null, citeTimer;
+const refLink = (e) => e.target.closest?.('.reader a[href^="#"]');
+function showCite(a) {
+  clearTimeout(citeTimer);
+  if (citeFor === a) return true;
+  const entry = document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.closest('.footnote-definition, li');
+  if (!entry) return false;
+  const copy = entry.cloneNode(true);
+  copy.querySelectorAll('.footnote-definition-label').forEach((n) => n.remove());
+  copy.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+  const c = copy.querySelectorAll('p, li, div').length <= 1 && splitCitation(copy.textContent);
+  if (c) {
+    const pub = esc(c.pub).replace(/https?:\/\/[^\s<]*[^\s<.,)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+    cite.innerHTML = `<p class="c-title">${esc(c.title)}</p><p>${esc(c.authors)}</p>${pub ? `<p class="c-pub">${pub}</p>` : ''}`;
+  } else cite.replaceChildren(...copy.childNodes);
+  cite.hidden = false;
+  citeFor = a;
+  const r = a.getBoundingClientRect(), w = cite.offsetWidth, h = cite.offsetHeight;
+  const above = r.bottom + 8 + h > innerHeight - 8 && r.top - 8 - h > 0;
+  cite.style.left = Math.max(12, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 12)) + 'px';
+  cite.style.top = (above ? r.top - 8 - h : r.bottom + 8) + 'px';
+  return true;
+}
+// Split a reference written as "Authors. Title. Publication." into its parts; null when
+// the text does not look like one (an ordinary footnote, say), so it is shown as written.
+function splitCitation(text) {
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!/\b(1[89]|20)\d\d[a-z]?\b/.test(text)) return null;
+  const stop = /[.?!](?=\s)/g;
+  let m, authors;
+  while ((m = stop.exec(text))) {
+    const word = text.slice(0, m.index).split(' ').pop();
+    if (/^\p{Lu}$|^(\p{Lu}[.-]+)+\p{Lu}$/u.test(word)) continue; // an initial, not the end of the names
+    authors = text.slice(0, m.index);
+    break;
+  }
+  if (!authors || m[0] !== '.') return null;
+  const names = authors.split(/[\s,]+/).filter(Boolean);
+  const named = names.filter((w) => /^\p{Lu}/u.test(w) || /^(and|et|al|of|the|for|de|del|der|van|von|la|le|di|da|dos|bin|&)$/.test(w)).length;
+  if (names.length > 2 && named / names.length < 0.8) return null;
+  let rest = text.slice(m.index + 1).trim(), title = rest, pub = '';
+  const end = /[.?!](?=\s)/.exec(rest);
+  if (end) {
+    title = rest.slice(0, end.index + (end[0] === '.' ? 0 : 1));
+    pub = rest.slice(end.index + 1).trim();
+  } else {
+    const tail = rest.match(/^(.*),\s*((?:\p{L}+ )?\d{4}[a-z]?)\.?$/u);
+    if (tail) [, title, pub] = tail;
+  }
+  title = title.replace(/\.$/, '');
+  return title ? { authors, title, pub: pub.replace(/\.$/, '') } : null;
+}
+function hideCite(delay = 0) {
+  clearTimeout(citeTimer);
+  citeTimer = setTimeout(() => { cite.hidden = true; citeFor = null; }, delay);
+}
+main.addEventListener('mouseover', (e) => { const a = canHover.matches && refLink(e); if (a) showCite(a); });
+main.addEventListener('mouseout', (e) => { if (refLink(e)) hideCite(150); });
+main.addEventListener('focusin', (e) => { const a = refLink(e); if (a && a.matches(':focus-visible')) showCite(a); });
+main.addEventListener('focusout', (e) => { if (refLink(e)) hideCite(150); });
+cite.addEventListener('mouseenter', () => clearTimeout(citeTimer));
+cite.addEventListener('mouseleave', () => hideCite(150));
+addEventListener('scroll', () => { if (citeFor) hideCite(); }, { passive: true });
+addEventListener('hashchange', () => hideCite());
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && citeFor) hideCite(); });
+document.addEventListener('click', (e) => { if (citeFor && !e.target.closest('#cite') && !refLink(e)) hideCite(); });
 
 // ---------- events ----------
 let typing;

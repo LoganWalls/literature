@@ -198,6 +198,12 @@ code { font: 14px var(--mono); }
 .reader sup { line-height: 0; }
 .reader .footnote-definition { font-size: .88em; color: var(--soft); display: flex; gap: 8px; }
 .reader .footnote-definition p { margin: 0 0 8px; }
+#cite { position: fixed; z-index: 30; width: max-content; max-width: min(420px, calc(100vw - 24px)); background: var(--plate); color: var(--ink); border: 1px solid var(--line2); border-radius: 10px; padding: 10px 13px; font: 14px/1.45 var(--font); box-shadow: 0 6px 24px rgb(0 0 0 / .14); overflow-wrap: break-word; }
+#cite p { margin: 0; }
+#cite p + p { margin-top: 4px; }
+#cite .c-title { font-weight: 600; text-wrap: balance; }
+#cite .c-pub { color: var(--soft); }
+#cite a { color: var(--accent); }
 .reader mark { scroll-margin-top: 140px; }
 
 /* ---------- desktop: a tighter scale than the touch sizes above ---------- */
