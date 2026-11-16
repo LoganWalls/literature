@@ -5,6 +5,7 @@
   --mark: #FFEFA3; --mark-ink: #1A1D23; --tint: #EDF0F5; --fig: #FFFFFF; --scrim: rgba(18, 23, 43, .35);
   --warn: #8A5A00;
   --font: "Hanken Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --serif: "Source Serif 4", "Iowan Old Style", Georgia, serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -168,27 +169,34 @@ code { font: 14px var(--mono); }
 .toc .l1 { color: var(--ink); font-weight: 600; }
 .toc .l3 { padding-left: 22px; }
 .toc .l4, .toc .l5, .toc .l6 { padding-left: 36px; }
-.reader { max-width: 72ch; font-size: 17px; line-height: 1.65; overflow-wrap: break-word; padding-bottom: 40px; }
-.reader h1 { font-size: 30px; line-height: 1.2; letter-spacing: -.015em; margin: 18px 0 20px; }
-.reader h2 { font-size: 22px; line-height: 1.25; margin: 40px 0 12px; }
-.reader h3 { font-size: 18.5px; margin: 30px 0 10px; }
-.reader h4, .reader h5, .reader h6 { font-size: 17px; margin: 24px 0 8px; }
-.reader h1, .reader h2, .reader h3, .reader h4, .reader h5, .reader h6 { font-weight: 600; scroll-margin-top: 84px; }
-.reader p { margin: 0 0 16px; }
-.reader a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-.reader img { display: block; max-width: 100%; height: auto; margin: 22px auto; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
-.reader blockquote { margin: 0 0 16px; padding-left: 16px; border-left: 3px solid var(--line2); color: var(--soft); }
-.reader pre { overflow-x: auto; background: var(--tint); border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 1.5; }
-.reader code { font: .88em var(--mono); background: var(--tint); padding: 1px 5px; border-radius: 4px; }
-.reader pre code { background: none; padding: 0; }
-.reader ul, .reader ol { padding-left: 24px; margin: 0 0 16px; }
-.reader hr { border: 0; border-top: 1px solid var(--line); margin: 30px 0; }
-.table-wrap { overflow-x: auto; margin: 0 0 18px; }
-.reader table { border-collapse: collapse; font-size: 15px; line-height: 1.4; }
-.reader th, .reader td { border: 1px solid var(--line2); padding: 6px 10px; text-align: left; vertical-align: top; }
-.reader th { background: var(--tint); font-weight: 600; }
-.reader .math-display { display: block; overflow-x: auto; overflow-y: hidden; padding: 6px 0; margin: 0 0 16px; text-align: center; }
-.reader .footnote-definition { font-size: 15px; color: var(--soft); display: flex; gap: 8px; }
+.reader { max-width: 42em; font: 18px/1.68 var(--serif); overflow-wrap: break-word; padding-bottom: 40px; }
+.reader > * { max-width: 31em; }
+.reader > pre, .reader > .table-wrap, .reader > figure, .reader > p:has(> img) { max-width: none; }
+.reader h1, .reader h2, .reader h3, .reader h4, .reader h5, .reader h6 { font-family: var(--font); font-weight: 600; scroll-margin-top: 84px; }
+.reader h1 { font-size: 1.65em; line-height: 1.18; letter-spacing: -.015em; margin: 14px 0 .5em; text-wrap: balance; }
+.reader h2 { font-size: 1.22em; line-height: 1.25; margin: 2.5em 0 .5em; }
+.reader h3 { font-size: 1em; line-height: 1.3; margin: 1.8em 0 .5em; }
+.reader h4, .reader h5, .reader h6 { font-size: 1em; font-weight: 500; line-height: 1.3; margin: 1.5em 0 .4em; }
+.reader p { margin: 0 0 .95em; }
+.reader a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+.reader img { display: block; max-width: 100%; max-height: min(540px, 80vh); width: auto; height: auto; margin: 2.1em 0; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.reader blockquote { margin: 1.3em 0; padding-left: 1em; border-left: 3px solid var(--line2); color: var(--soft); }
+.reader blockquote > :last-child { margin-bottom: 0; }
+.reader pre { overflow-x: auto; background: var(--tint); border-radius: 8px; padding: 12px 14px; margin: 1.3em 0; font-size: 13.5px; line-height: 1.5; width: fit-content; min-width: min(100%, 31em); }
+.reader code { font: .86em var(--mono); background: var(--tint); padding: 1px 5px; border-radius: 4px; }
+.reader pre code { background: none; padding: 0; font-size: 1em; }
+.reader ul, .reader ol { padding-left: 1.4em; margin: 1.3em 0; }
+.reader li { margin: 0 0 .3em; }
+.reader li > ul, .reader li > ol { margin: .3em 0; }
+.reader hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+.table-wrap { overflow-x: auto; margin: 1.3em 0; }
+.reader table { border-collapse: collapse; font: .86em/1.4 var(--font); font-variant-numeric: tabular-nums; }
+.reader th, .reader td { border-bottom: 1px solid var(--line); padding: 6px 16px 6px 0; text-align: left; vertical-align: top; }
+.reader th { font-weight: 600; border-bottom-color: var(--line2); }
+.reader .math-display { display: block; overflow-x: auto; overflow-y: hidden; padding: 6px 0; margin: 1.3em 0; text-align: center; }
+.reader .katex { font-size: 1.08em; }
+.reader sup { line-height: 0; }
+.reader .footnote-definition { font-size: .88em; color: var(--soft); display: flex; gap: 8px; }
 .reader .footnote-definition p { margin: 0 0 8px; }
 .reader mark { scroll-margin-top: 140px; }
 
@@ -231,12 +239,6 @@ code { font: 14px var(--mono); }
   .d-pub dt, .d-fig figcaption { font-size: 12.5px; }
   .read-layout { grid-template-columns: 220px minmax(0, 1fr); gap: 40px; }
   .toc { font-size: 13.5px; top: 72px; }
-  .reader { font-size: 16px; }
-  .reader h1 { font-size: 26px; }
-  .reader h2 { font-size: 20px; margin-top: 34px; }
-  .reader h3 { font-size: 17px; }
-  .reader h4, .reader h5, .reader h6 { font-size: 16px; }
-  .reader table, .reader .footnote-definition { font-size: 14px; }
 }
 
 /* ---------- small screens ---------- */
@@ -265,7 +267,7 @@ code { font: 14px var(--mono); }
   .d-fig { padding: 16px 16px 8px; }
   .d-head, .d-controls, .d-sec, .d-note { padding: 0 16px; }
   .d-title { font-size: 23px; }
-  .reader { font-size: 17px; }
-  .reader h1 { font-size: 25px; }
+  .reader { line-height: 1.62; }
+  .reader h1 { font-size: 1.45em; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
