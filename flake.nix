@@ -8,7 +8,7 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer poppler-utils nodejs uv ];
+          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer poppler-utils nodejs uv monolith ];
           # MinerU lives in a pinned uv project inside the repo (tools/mineru); the converter
           # runs it with `uv run --frozen`, which creates tools/mineru/.venv on first use.
           shellHook = ''

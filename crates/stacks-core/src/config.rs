@@ -86,6 +86,8 @@ impl Default for Network {
 pub struct Tools {
     pub pdftotext: String,
     pub pdfinfo: String,
+    /// Single-file web snapshots; set to "" to store raw HTML instead.
+    pub monolith: String,
 }
 
 impl Default for Tools {
@@ -93,6 +95,7 @@ impl Default for Tools {
         Tools {
             pdftotext: "pdftotext".into(),
             pdfinfo: "pdfinfo".into(),
+            monolith: "monolith".into(),
         }
     }
 }

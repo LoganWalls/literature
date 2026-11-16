@@ -108,6 +108,8 @@ pub struct Resolved {
     /// Candidate PDF URLs, best first: (url, label).
     pub pdf_urls: Vec<(String, String)>,
     pub needs_review: bool,
+    /// Paper unless resolved as a web page / social post.
+    pub kind: crate::meta::Kind,
     /// Notes on how metadata was obtained (for the user/agent).
     pub notes: Vec<String>,
 }

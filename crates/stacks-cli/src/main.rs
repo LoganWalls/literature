@@ -3,7 +3,7 @@ use serde_json::{json, Value as Json};
 use stacks_core::index::{Hit, Query};
 use stacks_core::ingest::{self, AddOptions};
 use stacks_core::ops::{self, ReadOpts};
-use stacks_core::{worker, Error, Library, Result};
+use stacks_core::{export, worker, Error, Library, Result};
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -29,7 +29,7 @@ struct Cli {
 enum Cmd {
     /// Create a new library
     Init { path: Option<PathBuf> },
-    /// Add a paper by DOI, arXiv id/URL, URL, or local PDF
+    /// Add a paper (DOI, arXiv id/URL, paper URL, local PDF) or a web page / post (URL, saved HTML)
     Add(AddArgs),
     /// Attach a file (or URL) to an existing item as a version, or as the primary original
     Attach {
@@ -90,6 +90,25 @@ enum Cmd {
     },
     /// Move items to .stacks/trash
     Rm { keys: Vec<String> },
+    /// Change an item's citekey (renames its folder)
+    Rename { key: String, new_key: String },
+    /// Export citations as BibTeX or CSL-JSON (all items unless keys/filters are given)
+    Export {
+        keys: Vec<String>,
+        /// Only items with this tag or its children (repeatable, AND)
+        #[arg(long = "tag", short = 't')]
+        tags: Vec<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// bibtex | csl-json
+        #[arg(long, short = 'f', default_value = "bibtex")]
+        format: String,
+        /// Write to a file instead of stdout
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+    },
+    /// Print the agent guide (AGENTS.md): workflows and conventions for using stacks
+    Guide,
     /// Show the conversion job queue
     Jobs {
         /// Include finished jobs
@@ -141,7 +160,8 @@ struct AddArgs {
     /// Use this citekey instead of the generated one
     #[arg(long)]
     key: Option<String>,
-    /// Use this local file as the original (e.g. a PDF you downloaded for a DOI)
+    /// Use this local file as the original: a PDF you downloaded for a DOI, or the HTML of a
+    /// login-walled page saved from your browser (metadata is then read from the file)
     #[arg(long)]
     file: Option<PathBuf>,
 }
@@ -367,6 +387,9 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}: identical file already stored as {}", r.id, r.path);
                 } else {
                     println!("{}: stored {} ({})", r.id, r.path, r.role);
+                    for n in &r.notes {
+                        println!("  · {n}");
+                    }
                     if r.job.is_some() {
                         println!("  reconversion queued");
                     }
@@ -558,6 +581,60 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 }
             });
+        }
+
+        Cmd::Rename { key, new_key } => {
+            let mut lib = open()?;
+            let key = lib.resolve_key(&key)?;
+            let r = ops::rename(&mut lib, &key, &new_key)?;
+            out(j, json!(r), || println!("renamed {} -> {}", r.old, r.new));
+        }
+
+        Cmd::Export {
+            keys,
+            tags,
+            kind,
+            format,
+            output,
+        } => {
+            let lib = open()?;
+            let fmt = export::Format::parse(&format)?;
+            let keys: Vec<String> = if keys.is_empty() {
+                let q = Query {
+                    tags,
+                    kind,
+                    limit: usize::MAX >> 1,
+                    ..Default::default()
+                };
+                let mut ids: Vec<String> =
+                    lib.index.search(&q)?.into_iter().map(|h| h.id).collect();
+                ids.sort();
+                ids
+            } else {
+                if !tags.is_empty() || kind.is_some() {
+                    return Err(Error::invalid("give either keys or --tag/--kind filters"));
+                }
+                keys.iter()
+                    .map(|k| lib.resolve_key(k))
+                    .collect::<Result<_>>()?
+            };
+            let text = export::export(&lib, &keys, fmt)?;
+            match &output {
+                Some(p) => {
+                    stacks_core::fsutil::atomic_write(p, text.as_bytes())?;
+                    out(j, json!({"path": p, "count": keys.len()}), || {
+                        eprintln!("wrote {} item(s) to {}", keys.len(), p.display())
+                    });
+                }
+                None if j && fmt == export::Format::CslJson => print!("{text}"),
+                None if j => println!("{}", json!({"count": keys.len(), "bibtex": text})),
+                None => print!("{text}"),
+            }
+        }
+
+        Cmd::Guide => {
+            let text = stacks_core::library::AGENTS_MD;
+            out(j, json!({"guide": text}), || print!("{text}"));
         }
 
         Cmd::Jobs { all, clear, limit } => {

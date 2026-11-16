@@ -226,3 +226,113 @@ fn failed_conversion_is_reported() {
     assert_eq!(code, 5);
     assert_eq!(v["error"]["code"], "not_ready");
 }
+
+// Fake HTML converter: emits markdown with an inlined (data: URI) image, as Defuddle does
+// for monolith/SingleFile snapshots.
+const FAKE_HTML_CONVERTER: &str = r#"#!/bin/sh
+set -e
+out="$2"
+mkdir -p "$out"
+cat > "$out/content.md" <<'MD'
+Some opening words about frobnication.
+
+![chart](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==)
+
+## Details
+
+More text.
+MD
+"#;
+
+const SAVED_PAGE: &str = r#"<!DOCTYPE html>
+<!--
+ Page saved with SingleFile
+ url: https://blog.example.com/posts/frobnication/
+ saved date: Sun Nov 15 2026
+-->
+<html lang="en"><head><title>Frobnication | Example Blog</title>
+<meta property="og:site_name" content="Example Blog">
+<script type="application/ld+json">{"@type":"BlogPosting","headline":"On Frobnication",
+ "datePublished":"2025-02-03","author":{"@type":"Person","name":"Ada Lovelace"}}</script>
+</head><body><article><p>Some opening words about frobnication.</p></article></body></html>"#;
+
+#[test]
+fn web_item_rename_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    ok(&lib, &["init", lib.to_str().unwrap()]);
+    assert!(lib.join("AGENTS.md").is_file());
+    std::fs::write(
+        lib.join("stacks.toml"),
+        "[converters]\nhtml = [\"converters/fake-html.sh\"]\n\n[network]\nenabled = false\n\n[tools]\nmonolith = \"\"\n",
+    )
+    .unwrap();
+    let fake = lib.join("converters/fake-html.sh");
+    std::fs::write(&fake, FAKE_HTML_CONVERTER).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let page = dir.path().join("saved.html");
+    std::fs::write(&page, SAVED_PAGE).unwrap();
+
+    let v = ok(
+        &lib,
+        &["add", page.to_str().unwrap(), "--wait", "--timeout", "60"],
+    );
+    assert_eq!(v["result"]["status"], "added", "{v}");
+    let key = v["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(key, "lovelace2025frobnication");
+    assert_eq!(v["conversion"]["status"], "done", "{v}");
+
+    let show = ok(&lib, &["show", &key]);
+    assert_eq!(show["kind"], "web");
+    assert_eq!(show["csl"]["type"], "post-weblog");
+    assert_eq!(
+        show["csl"]["URL"],
+        "https://blog.example.com/posts/frobnication/"
+    );
+    let item = lib.join("items").join(&key);
+    assert!(item.join("original.html").is_file());
+    let content = std::fs::read_to_string(item.join("content.md")).unwrap();
+    assert!(!content.contains("data:image"), "{content}");
+    assert!(content.contains("# On Frobnication"), "{content}");
+    let imgs: Vec<_> = std::fs::read_dir(item.join("images")).unwrap().collect();
+    assert_eq!(imgs.len(), 1);
+
+    // Same URL (with tracking junk) is recognised as a duplicate without fetching.
+    let v = ok(
+        &lib,
+        &[
+            "add",
+            "https://blog.example.com/posts/frobnication?utm_source=feed",
+        ],
+    );
+    assert_eq!(v["result"]["status"], "exists", "{v}");
+    let s = ok(&lib, &["list", "--kind", "web"]);
+    assert_eq!(s["count"], 1);
+
+    // Rename updates folder, frontmatter and index.
+    ok(&lib, &["rename", &key, "lovelace2025frob"]);
+    let item = lib.join("items/lovelace2025frob");
+    let content = std::fs::read_to_string(item.join("content.md")).unwrap();
+    assert!(content.contains("id = \"lovelace2025frob\""), "{content}");
+    let s = ok(&lib, &["search", "frobnication"]);
+    assert_eq!(s["items"][0]["id"], "lovelace2025frob");
+    let (code, _) = stacks(&lib, &["show", &key]);
+    assert_eq!(code, 3);
+
+    // Exports.
+    let bib = lib.join("refs.bib");
+    ok(&lib, &["export", "-o", bib.to_str().unwrap()]);
+    let bib = std::fs::read_to_string(bib).unwrap();
+    assert!(bib.starts_with("@misc{lovelace2025frob,"), "{bib}");
+    assert!(
+        bib.contains("Lovelace, Ada") && bib.contains("urldate"),
+        "{bib}"
+    );
+    let csl = ok(&lib, &["export", "--format", "csl-json"]);
+    assert_eq!(csl[0]["id"], "lovelace2025frob");
+    assert_eq!(csl[0]["author"][0]["family"], "Lovelace");
+}

@@ -386,6 +386,55 @@ pub fn set_field(lib: &mut Library, key: &str, field: &str, value: Option<&str>)
     Ok(m)
 }
 
+// ---------------- rename ----------------
+
+#[derive(Debug, Serialize)]
+pub struct RenameResult {
+    pub old: String,
+    pub new: String,
+    pub dir: std::path::PathBuf,
+}
+
+/// Rename an item's citekey: moves the folder, updates meta.toml, content.md's frontmatter,
+/// the index and any job records.
+pub fn rename(lib: &mut Library, old: &str, new: &str) -> Result<RenameResult> {
+    crate::citekey::validate(new)?;
+    if old == new {
+        return Err(Error::invalid("new citekey is the same as the old one"));
+    }
+    if !lib.item_exists(old) {
+        return Err(Error::not_found(format!("no item '{old}'")));
+    }
+    if lib.taken(new) {
+        return Err(Error::conflict(format!("citekey '{new}' already exists")));
+    }
+    if lib.index.job_running(old)? {
+        return Err(Error::conflict(format!(
+            "{old} is being converted right now; retry when `stacks jobs` shows it finished"
+        )));
+    }
+    std::fs::rename(lib.item_dir(old), lib.item_dir(new))?;
+    lib.index.remove(old)?;
+    lib.index.rename_jobs(old, new)?;
+    let m = lib.load(new)?; // folder name is authoritative for the id
+    let content = lib.content_path(new);
+    if let Ok(text) = std::fs::read_to_string(&content) {
+        let fm_end = body_start(&text);
+        let old_line = format!("id = \"{old}\"");
+        if let Some(pos) = text[..fm_end].find(&old_line) {
+            let mut t = text.clone();
+            t.replace_range(pos..pos + old_line.len(), &format!("id = \"{new}\""));
+            atomic_write(&content, t.as_bytes())?;
+        }
+    }
+    lib.save(&m)?;
+    Ok(RenameResult {
+        old: old.into(),
+        new: new.into(),
+        dir: lib.item_dir(new),
+    })
+}
+
 // ---------------- reconvert / reindex ----------------
 
 pub fn reconvert(lib: &mut Library, keys: &[String]) -> Result<Vec<(String, i64)>> {
@@ -530,6 +579,26 @@ pub fn doctor(lib: &mut Library) -> Result<Vec<Check>> {
             f.map(|p| p.display().to_string())
                 .unwrap_or("not found (install Node.js)".into()),
         );
+    }
+    {
+        let m = lib.config.tools.monolith.clone();
+        let (ok, detail) = if m.trim().is_empty() {
+            (
+                true,
+                "disabled: web pages are stored as raw HTML".to_string(),
+            )
+        } else {
+            match crate::web::monolith_path(&lib.config, &lib.root) {
+                Some(p) => (true, p.display().to_string()),
+                None => (
+                    false,
+                    format!(
+                        "{m} not found; web pages will be stored as raw HTML (images stay remote)"
+                    ),
+                ),
+            }
+        };
+        add("tool:monolith", ok, detail);
     }
     for t in [
         lib.config.tools.pdftotext.clone(),

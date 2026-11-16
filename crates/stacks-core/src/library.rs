@@ -12,6 +12,8 @@ pub const NOTES_FILE: &str = "notes.md";
 
 pub const MINERU_SH: &str = include_str!("../../../converters/mineru.sh");
 pub const DEFUDDLE_SH: &str = include_str!("../../../converters/defuddle.sh");
+/// Agent guide; also shipped as a Claude Code skill (skills/stacks/SKILL.md).
+pub const AGENTS_MD: &str = include_str!("../../../skills/stacks/AGENTS.md");
 
 pub struct Library {
     pub root: PathBuf,
@@ -40,6 +42,10 @@ impl Library {
         let gi = root.join(".gitignore");
         if !gi.exists() {
             atomic_write(&gi, b".stacks/\n")?;
+        }
+        let agents = root.join("AGENTS.md");
+        if !agents.exists() {
+            atomic_write(&agents, AGENTS_MD.as_bytes())?;
         }
         let conv = root.join("converters");
         std::fs::create_dir_all(&conv)?;

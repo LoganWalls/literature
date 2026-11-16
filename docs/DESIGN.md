@@ -202,12 +202,19 @@ Later: MCP server, web UI (+ clipper ingest endpoint and clipper fork), embeddin
 
 ## Implementation status (2026-11-15)
 
-M0–M3 are implemented on branch `stacks-core`; M4–M5 are next.
+M0–M5 are implemented on branch `stacks-core`.
 
 - Tested on 5 local PDFs (DOI sniffing ×3 verified against page text, Crossref bibliographic search ×1 preferring the original over a reprint, arXiv-id sniffing ×1) and arXiv 2610.29162 (arXiv HTML → markdown with 9 SVG figures in ~2s).
 - MinerU 4.2 on Apple Silicon: ~3s/page for a born-digital 14-page article (25 images extracted); ~5s/page for a 27-page scanned 1992 article (OCR, clean nested outline).
 - Identifier sniffing needs poppler (`pdftotext`/`pdfinfo`); without it, local PDFs get guessed metadata (`needs_review = true`).
 - `stacks read`/`show`/`--key` arguments accept citekeys, unique citekey prefixes, DOIs and arXiv ids.
+- Web items (M4): a URL without scholarly metadata becomes `kind = "web"` (or `"post"` for social hosts / schema.org posting types). Metadata comes from JSON-LD, then OpenGraph/meta tags, `<time datetime>` and date-shaped URL paths. CSL types are `webpage`, `post-weblog`, `article-newspaper` or `post`, and `accessed` is recorded.
+  - The original is a monolith snapshot of the fetched HTML (`-j -M`: no scripts, deterministic, so re-snapshots of an unchanged page dedup by sha256).
+  - Saved HTML (`add page.html`, or `add <url> --file page.html`, which never fetches the URL) is run through monolith to inline local assets, unless it already is a SingleFile/monolith file. Its URL comes from the canonical link or the "saved from" header.
+  - Dedup uses the normalized URL: https, no www/fragment/tracking params, twitter.com → x.com. Re-adding a URL reports `exists`; `attach <key> <url>` stores a fresh snapshot.
+  - Post-processing extracts `data:` URI images into `images/`. When Defuddle finds no body (JS shells such as Bluesky), `content.md` falls back to the page metadata (for posts, the post text), with converter `page-meta`.
+  - Tested live: a blog post (3–4 images, 23-section outline, ~6s), a Wikipedia article (16 sections) and a Bluesky post (metadata fallback).
+- Output (M5): `export` writes BibTeX (biblatex-friendly `eprint`/`urldate`, LaTeX escaping, acronym protection) or CSL-JSON for all items, keys, or `--tag`/`--kind` filters. `rename` moves the folder and updates meta, `content.md` frontmatter, the index and job records; it refuses while the item is converting. The agent guide is `skills/stacks/AGENTS.md`, also a Claude Code skill (`SKILL.md`), installed into new libraries and printed by `stacks guide`.
 
 ## Open questions / risks
 

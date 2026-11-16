@@ -9,6 +9,7 @@ use crate::ident::{self, Input};
 use crate::library::Library;
 use crate::meta::{ConvStatus, CslDate, FileEntry, Kind, Meta, Name, Role};
 use crate::resolve::{self, Http, Resolved};
+use crate::web;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -120,6 +121,65 @@ fn looks_html(b: &[u8]) -> bool {
     head.contains("<html") || head.contains("<!doctype html") || head.contains("<head")
 }
 
+/// A saved web page on disk: inline its local assets with monolith unless it already is a
+/// single-file snapshot (SingleFile, monolith) or monolith is unavailable.
+fn html_original_from_file(
+    lib: &Library,
+    path: &Path,
+    source: Option<String>,
+    notes: &mut Vec<String>,
+) -> Result<Original> {
+    let mut o = file_original(path, source)?;
+    if o.ext != "html" {
+        return Ok(o);
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(path)?).to_string();
+    if !web::is_single_file(&text) && web::monolith_path(&lib.config, &lib.root).is_some() {
+        match web::snapshot(&lib.config, &lib.root, web::SnapInput::File(path)) {
+            Ok(b) => {
+                o.blob = Blob::Bytes(b);
+                o.label = Some("snapshot".into());
+            }
+            Err(e) => notes.push(format!("stored the file as-is ({})", e.message)),
+        }
+    }
+    Ok(o)
+}
+
+/// Snapshot fetched HTML (assets inlined); falls back to the raw HTML.
+fn html_original_from_fetch(
+    lib: &Library,
+    body: Vec<u8>,
+    final_url: &str,
+    notes: &mut Vec<String>,
+) -> Original {
+    let blob = if web::monolith_path(&lib.config, &lib.root).is_some() {
+        match web::snapshot(
+            &lib.config,
+            &lib.root,
+            web::SnapInput::Html {
+                html: &body,
+                base: final_url,
+            },
+        ) {
+            Ok(b) => Blob::Bytes(b),
+            Err(e) => {
+                notes.push(format!("snapshot failed, stored raw HTML ({})", e.message));
+                Blob::Bytes(body)
+            }
+        }
+    } else {
+        notes.push("monolith not installed: stored raw HTML (images stay remote)".into());
+        Blob::Bytes(body)
+    };
+    Original {
+        blob,
+        ext: "html",
+        source: Some(final_url.to_string()),
+        label: Some("snapshot".into()),
+    }
+}
+
 /// Try candidate PDF URLs in order; return the first that really is a PDF.
 fn download_pdf(
     http: &Http,
@@ -162,8 +222,9 @@ pub fn add(lib: &mut Library, input: &str, opts: &AddOptions) -> Result<AddResul
         ))
     })?;
 
+    let mut early_notes = Vec::new();
     let mut user_file = match &opts.file {
-        Some(f) => Some(file_original(f, None)?),
+        Some(f) => Some(html_original_from_file(lib, f, None, &mut early_notes)?),
         None => None,
     };
 
@@ -171,6 +232,7 @@ pub fn add(lib: &mut Library, input: &str, opts: &AddOptions) -> Result<AddResul
     let early = match &parsed {
         Input::Doi(d) => lib.index.find_duplicate(Some(d), None, "", None)?,
         Input::Arxiv { id, .. } => lib.index.find_duplicate(None, Some(id), "", None)?,
+        Input::Url(u) => lib.index.find_by_url(u)?,
         _ => None,
     };
     if let (Some(id), None) = (&early, &user_file) {
@@ -189,32 +251,76 @@ pub fn add(lib: &mut Library, input: &str, opts: &AddOptions) -> Result<AddResul
     let mut res: Resolved = match &parsed {
         Input::File(p) => {
             let o = file_original(p, None)?;
-            if o.ext != "pdf" {
-                return Err(Error::invalid(
-                    "adding local HTML files is not supported yet (web items: milestone M4)",
-                ));
+            if o.ext == "html" {
+                // A page saved from the browser (e.g. login-walled): metadata from the file.
+                let html = String::from_utf8_lossy(&std::fs::read(p)?).to_string();
+                let r = resolve_html(&http, lib, &html, None)?;
+                original = Some(html_original_from_file(
+                    lib,
+                    p,
+                    r.meta.url.clone(),
+                    &mut early_notes,
+                )?);
+                r
+            } else {
+                let r = resolve::resolve_pdf(&http, &lib.config, p)?;
+                original = Some(o);
+                r
             }
-            let r = resolve::resolve_pdf(&http, &lib.config, p)?;
-            original = Some(o);
-            r
         }
         Input::Doi(d) => resolve::resolve_doi(&http, &lib.config, d)?,
         Input::Arxiv { id, version } => {
             resolve::resolve_arxiv(&http, &lib.config, id, version.as_deref())?
         }
-        Input::Url(u) => resolve_url(&http, lib, u, &mut original)?,
+        Input::Url(u) => match (&opts.file, &user_file) {
+            // URL + saved HTML: don't fetch (it's probably login-walled); read the file.
+            (Some(f), Some(o)) if o.ext == "html" => {
+                let html = String::from_utf8_lossy(&std::fs::read(f)?).to_string();
+                resolve_html(&http, lib, &html, Some(u))?
+            }
+            _ => resolve_url(&http, lib, u, &mut original)?,
+        },
     };
-    if user_file.is_some() {
-        original = user_file.take();
+    res.notes.splice(0..0, early_notes);
+    if let Some(mut o) = user_file.take() {
+        if o.source.is_none() || matches!(parsed, Input::Url(_)) {
+            o.source = Some(input.to_string());
+        }
+        original = Some(o);
     }
 
     // Dedup against the library.
-    if let Some(existing) = lib.index.find_duplicate(
-        res.doi.as_deref(),
-        res.arxiv.as_deref(),
-        &res.meta.title,
-        res.meta.year(),
-    )? {
+    let existing = if res.kind == Kind::Paper {
+        lib.index.find_duplicate(
+            res.doi.as_deref(),
+            res.arxiv.as_deref(),
+            &res.meta.title,
+            res.meta.year(),
+        )?
+    } else {
+        let mut hit = None;
+        for u in [res.meta.url.as_deref(), Some(input)].into_iter().flatten() {
+            if hit.is_none() {
+                hit = lib.index.find_by_url(u)?;
+            }
+        }
+        hit
+    };
+    if let Some(existing) = existing {
+        // Re-adding a URL doesn't pile up snapshots; a user-saved file is kept as a version.
+        if res.kind != Kind::Paper && opts.file.is_none() && !matches!(parsed, Input::File(_)) {
+            let m = lib.load(&existing)?;
+            return Ok(AddResult {
+                id: existing.clone(),
+                status: AddStatus::Exists,
+                job: None,
+                needs_review: m.stacks.needs_review,
+                notes: vec![format!(
+                    "already in library; `stacks attach {existing} <url>` stores a fresh snapshot"
+                )],
+                title: m.title,
+            });
+        }
         return merge_into(lib, &existing, original, &mut res, &http);
     }
     if let Some(o) = &original {
@@ -231,7 +337,11 @@ pub fn add(lib: &mut Library, input: &str, opts: &AddOptions) -> Result<AddResul
     }
 
     // Fetch the original if we don't have one.
-    if original.is_none() && res.pdf_urls.is_empty() && !matches!(parsed, Input::File(_)) {
+    if original.is_none()
+        && res.pdf_urls.is_empty()
+        && res.kind == Kind::Paper
+        && !matches!(parsed, Input::File(_))
+    {
         res.notes.push(
             "no open-access PDF found; attach one later with `stacks attach <key> <file>`".into(),
         );
@@ -263,7 +373,7 @@ pub fn add(lib: &mut Library, input: &str, opts: &AddOptions) -> Result<AddResul
         }
     };
     meta.stacks.id = key.clone();
-    meta.stacks.kind = Kind::Paper;
+    meta.stacks.kind = res.kind;
     meta.stacks.tags = dedup(tags);
     meta.stacks.added = now_rfc3339();
     meta.stacks.source = Some(input.to_string());
@@ -377,15 +487,53 @@ fn resolve_url(
         });
         return r;
     }
+    if !looks_html(&body) && !ctype.contains("html") {
+        return Err(Error::invalid(format!(
+            "{url}: not an HTML page or PDF ({ctype})"
+        )));
+    }
     let html = String::from_utf8_lossy(&body).to_string();
-    let pm = resolve::parse_page_meta(&html, &final_url);
+    let mut r = resolve_html(http, lib, &html, Some(&final_url))?;
+    if r.kind != Kind::Paper {
+        if web::looks_empty(&html) {
+            r.notes.push(
+                "the page has very little text (login wall or JS-rendered?); save it from your \
+                 browser and re-add with `stacks add <url> --file page.html`"
+                    .into(),
+            );
+        }
+        *original = Some(html_original_from_fetch(
+            lib,
+            body,
+            &final_url,
+            &mut r.notes,
+        ));
+    }
+    Ok(r)
+}
+
+/// Resolve an HTML document (fetched or saved): scholarly metadata (arXiv id, DOI,
+/// citation_* tags) routes to the paper path; anything else becomes a web item / post.
+fn resolve_html(http: &Http, lib: &Library, html: &str, url: Option<&str>) -> Result<Resolved> {
+    let base = url
+        .map(str::to_string)
+        .or_else(|| web::saved_from_url(html))
+        .unwrap_or_default();
+    let pm = resolve::parse_page_meta(html, &base);
     if let Some((id, v)) = pm.arxiv.as_deref().and_then(ident::parse_arxiv) {
         return resolve::resolve_arxiv(http, &lib.config, &id, v.as_deref());
     }
     if let Some(d) = &pm.doi {
         let mut r = match resolve::resolve_doi(http, &lib.config, d) {
             Ok(r) => r,
-            Err(e) if e.code == crate::error::Code::NotFound => page_resolved(&pm, &final_url),
+            Err(e)
+                if e.code == crate::error::Code::NotFound
+                    || e.code == crate::error::Code::Network =>
+            {
+                let mut r = page_resolved(&pm, &base);
+                r.notes.push(format!("DOI lookup failed: {}", e.message));
+                r
+            }
             Err(e) => return Err(e),
         };
         if let Some(p) = &pm.pdf_url {
@@ -394,16 +542,13 @@ fn resolve_url(
         return Ok(r);
     }
     if pm.title.is_some() && (!pm.authors.is_empty() || pm.pdf_url.is_some()) {
-        let mut r = page_resolved(&pm, &final_url);
+        let mut r = page_resolved(&pm, &base);
         if let Some(p) = &pm.pdf_url {
             r.add_pdf(p.clone(), "publisher");
         }
         return Ok(r);
     }
-    Err(Error::invalid(format!(
-        "{url}: no paper metadata found on the page. Saving general web pages is milestone M4; \
-         for now add the DOI/arXiv id, or a PDF with `stacks add <file>`."
-    )))
+    Ok(web::resolve_web(html, url))
 }
 
 fn page_resolved(pm: &resolve::PageMeta, url: &str) -> Resolved {
@@ -420,7 +565,7 @@ fn page_resolved(pm: &resolve::PageMeta, url: &str) -> Resolved {
     r.meta.author = pm.authors.iter().map(|a| Name::parse(a)).collect();
     r.meta.issued = pm.date.as_deref().and_then(CslDate::parse);
     r.meta.container_title = pm.container.clone();
-    r.meta.url = Some(url.to_string());
+    r.meta.url = (!url.is_empty()).then(|| url.to_string());
     r.meta.doi = pm.doi.clone();
     r.meta.abstract_ = pm.abstract_.clone();
     r.doi = pm.doi.clone();
@@ -583,6 +728,8 @@ fn unique_rel(dir: &Path, rel: &str) -> String {
 #[derive(Debug, Serialize)]
 pub struct AttachResult {
     pub id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub path: String,
     pub role: String,
     pub job: Option<i64>,
@@ -598,25 +745,27 @@ pub fn attach(
     primary: bool,
 ) -> Result<AttachResult> {
     let mut meta = lib.load(key)?;
+    let mut notes = Vec::new();
     let o = if Path::new(what).is_file() {
-        file_original(Path::new(what), None)?
+        html_original_from_file(lib, Path::new(what), None, &mut notes)?
     } else if what.starts_with("http://") || what.starts_with("https://") {
         let http = Http::new(&lib.config)?;
         let (final_url, _, body) = http.fetch(what, None)?;
-        let ext = if is_pdf(&body) {
-            "pdf"
+        if is_pdf(&body) {
+            Original {
+                blob: Blob::Bytes(body),
+                ext: "pdf",
+                source: Some(final_url),
+                label: None,
+            }
         } else if looks_html(&body) {
-            "html"
+            let mut o = html_original_from_fetch(lib, body, &final_url, &mut notes);
+            o.label = Some(format!("snapshot-{}", chrono::Utc::now().format("%Y%m%d")));
+            o
         } else {
             return Err(Error::invalid(format!(
                 "{what}: not a PDF or HTML document"
             )));
-        };
-        Original {
-            blob: Blob::Bytes(body),
-            ext,
-            source: Some(final_url),
-            label: None,
         }
     } else {
         return Err(Error::not_found(format!(
@@ -627,6 +776,7 @@ pub fn attach(
     if let Some(f) = meta.stacks.files.iter().find(|f| f.sha256 == sha) {
         return Ok(AttachResult {
             id: key.into(),
+            notes,
             path: f.path.clone(),
             role: f.role.as_str().into(),
             job: None,
@@ -640,6 +790,7 @@ pub fn attach(
     let (job, rel) = store_file(lib, &mut meta, o, label, primary)?;
     Ok(AttachResult {
         id: key.into(),
+        notes,
         path: rel,
         role: if primary {
             "primary".into()

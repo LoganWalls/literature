@@ -234,6 +234,17 @@ impl Index {
             ids.push(("arxiv", a.clone()));
             ids.push(("doi", format!("10.48550/arxiv.{a}")));
         }
+        // Web items dedup by normalized URL (papers use DOI/arXiv/title).
+        if m.stacks.kind != crate::meta::Kind::Paper {
+            for u in [m.url.as_deref(), m.stacks.source.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = crate::web::normalize_url(u) {
+                    ids.push(("url", n));
+                }
+            }
+        }
         ids.sort();
         ids.dedup();
         for (scheme, value) in ids {
@@ -330,6 +341,21 @@ impl Index {
             }
         }
         Ok(None)
+    }
+
+    /// Find a web item by (normalized) URL.
+    pub fn find_by_url(&self, url: &str) -> Result<Option<String>> {
+        let Some(n) = crate::web::normalize_url(url) else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT item_id FROM ids WHERE scheme='url' AND value=?1 LIMIT 1",
+                [n],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn find_by_sha(&self, sha: &str) -> Result<Option<(String, String)>> {
@@ -618,6 +644,26 @@ impl Index {
             "DELETE FROM jobs WHERE item_id=?1 AND status='queued'",
             [item_id],
         )?;
+        Ok(())
+    }
+
+    /// Is a job for this item currently being processed?
+    pub fn job_running(&self, item_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM jobs WHERE item_id=?1 AND status='running' LIMIT 1",
+                [item_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Point job records at a renamed item.
+    pub fn rename_jobs(&self, old: &str, new: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE jobs SET item_id=?2 WHERE item_id=?1", [old, new])?;
         Ok(())
     }
 

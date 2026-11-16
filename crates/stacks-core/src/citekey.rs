@@ -27,6 +27,14 @@ pub fn base_key(meta: &Meta, format: &str) -> String {
     let author = meta
         .author
         .first()
+        // Long organisation names ("Contributors to Wikimedia projects") make poor keys;
+        // the site/container name is used instead.
+        .filter(|a| {
+            a.family.is_some()
+                || a.literal
+                    .as_deref()
+                    .is_none_or(|l| l.split_whitespace().count() < 3)
+        })
         .and_then(|a| {
             a.family_or_literal()
                 .map(str::to_string)
@@ -35,10 +43,19 @@ pub fn base_key(meta: &Meta, format: &str) -> String {
         // Multi-word family names are joined: "van Dijk" -> "vandijk".
         .map(|s| slug_word(&s))
         .filter(|s| !s.is_empty())
-        // No author (e.g. web pages): fall back to the container (site/journal) name.
-        .or_else(|| meta.container_title.as_deref().map(slug_word))
+        // No author (e.g. web pages): fall back to a short container (site/journal) name,
+        // else the site's domain ("en.wikipedia.org" -> "wikipedia").
+        .or_else(|| {
+            meta.container_title
+                .as_deref()
+                .filter(|c| c.split_whitespace().count() < 3)
+                .map(slug_word)
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta.url.as_deref().and_then(domain_label))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "anon".into());
+    let author: String = author.chars().take(24).collect();
     let year = meta
         .year()
         .map(|y| y.to_string())
@@ -57,6 +74,24 @@ pub fn base_key(meta: &Meta, format: &str) -> String {
     } else {
         key
     }
+}
+
+/// Main label of a URL's host: skips the TLD and short second-level labels (co.uk, com.au).
+fn domain_label(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    let labels: Vec<&str> = host.split('.').collect();
+    let mut i = labels.len().checked_sub(2)?;
+    while i > 0
+        && labels[i].len() <= 3
+        && matches!(
+            labels[i],
+            "co" | "com" | "ac" | "org" | "net" | "gov" | "edu"
+        )
+    {
+        i -= 1;
+    }
+    Some(slug_word(labels[i])).filter(|s| !s.is_empty())
 }
 
 /// Pick a free key: base, then base + a, b, ..., z, aa, ab, ...
@@ -127,6 +162,18 @@ mod tests {
             ..m
         };
         assert_eq!(base_key(&m2, "{author}{year}{title}"), "muller2017muller");
+    }
+
+    #[test]
+    fn domains() {
+        assert_eq!(
+            domain_label("https://en.wikipedia.org/wiki/X").as_deref(),
+            Some("wikipedia")
+        );
+        assert_eq!(
+            domain_label("https://www.bbc.co.uk/news").as_deref(),
+            Some("bbc")
+        );
     }
 
     #[test]

@@ -25,3 +25,6 @@ arxiv_html = true
 [tools]
 pdftotext = "pdftotext"
 pdfinfo = "pdfinfo"
+# Single-file HTML snapshots of web pages (https://github.com/Y2Z/monolith).
+# Set to "" to store the fetched HTML as-is.
+monolith = "monolith"

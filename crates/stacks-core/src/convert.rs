@@ -131,6 +131,44 @@ pub fn convert_item(
             }
         }
     }
+    // Web pages / posts whose body couldn't be extracted (JS shells): keep what the page
+    // metadata says (for posts that is usually the full text).
+    if meta.stacks.kind != crate::meta::Kind::Paper {
+        if let Some(text) = meta.abstract_.as_deref().filter(|t| !t.trim().is_empty()) {
+            log(&format!("{key}: falling back to page metadata"));
+            let body = format!(
+                "# {}\n\n{text}\n\n> Extracted from page metadata only; the page body could not be \
+                 converted. Save the page from a browser and `stacks attach {key} <file> --primary` \
+                 for the full content.\n",
+                meta.title
+            );
+            let plan = Plan {
+                converter: "page-meta".into(),
+                command: vec![],
+                input: meta
+                    .primary_file()
+                    .map(|f| f.path.clone())
+                    .unwrap_or_default(),
+                base_url: None,
+            };
+            let content = format!("{}{body}", frontmatter(&meta, &plan));
+            atomic_write(&lib.content_path(key), content.as_bytes())?;
+            set_status(lib, key, |m| {
+                m.stacks.conversion.status = ConvStatus::Done;
+                m.stacks.conversion.from = Some(plan.input.clone());
+                m.stacks.conversion.converter = Some("page-meta".into());
+                m.stacks.conversion.at = Some(now_rfc3339());
+                m.stacks.conversion.error = None;
+            })?;
+            return Ok(ConvertOutcome {
+                id: key.into(),
+                converter: "page-meta".into(),
+                from: plan.input,
+                images: 0,
+                tokens: crate::outline::estimate_tokens(&content),
+            });
+        }
+    }
     let msg = errors.join("\n---\n");
     let stored = msg.clone();
     set_status(lib, key, |m| {
@@ -408,7 +446,17 @@ pub fn localize_images(
             None => c[0].to_string(),
         })
         .to_string();
-    (pass2, stored)
+    // Inline images the patterns above missed (e.g. alt text containing brackets).
+    let data_uri =
+        Regex::new(r#"data:image/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=.+-]+)*,[A-Za-z0-9+/=%._~-]+"#)
+            .unwrap();
+    let pass3 = data_uri
+        .replace_all(&pass2, |c: &regex::Captures| match fetch(&c[0]) {
+            Some(name) => format!("images/{name}"),
+            None => c[0].to_string(),
+        })
+        .to_string();
+    (pass3, stored)
 }
 
 fn store_image(
@@ -419,9 +467,6 @@ fn store_image(
     http: &Http,
     used: &mut std::collections::HashSet<String>,
 ) -> Option<String> {
-    if target.starts_with("data:") {
-        return None;
-    }
     let name_from = |s: &str| -> String {
         let last = s
             .split(['?', '#'])
@@ -452,6 +497,20 @@ fn store_image(
         n
     };
 
+    if target.starts_with("data:") {
+        // Snapshots (monolith, SingleFile) inline images as data: URIs; store them as files
+        // so content.md stays small.
+        let (mime, bytes) = decode_data_uri(target)?;
+        let ext = match mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/svg+xml" => "svg",
+            m => m.strip_prefix("image/")?,
+        };
+        let sha = crate::fsutil::sha256_bytes(&bytes);
+        let name = pick_name(format!("inline-{}.{}", &sha[..12], safe_file_name(ext)));
+        std::fs::write(images_dir.join(&name), bytes).ok()?;
+        return Some(name);
+    }
     let is_remote =
         target.starts_with("http://") || target.starts_with("https://") || target.starts_with("//");
     if !is_remote {
@@ -497,6 +556,47 @@ fn store_image(
     let name = pick_name(name);
     std::fs::write(images_dir.join(&name), body).ok()?;
     Some(name)
+}
+
+/// Decode `data:<mime>[;base64],<data>` into (mime, bytes).
+fn decode_data_uri(s: &str) -> Option<(String, Vec<u8>)> {
+    use base64::Engine;
+    let rest = s.strip_prefix("data:")?;
+    let (head, data) = rest.split_once(',')?;
+    let mut parts = head.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_lowercase();
+    let b64 = head.split(';').any(|p| p.trim() == "base64");
+    let bytes = if b64 {
+        let clean: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(clean.trim_end_matches('='))
+            .or_else(|_| {
+                base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.trim_end_matches('='))
+            })
+            .ok()?
+    } else {
+        percent_decode(data)
+    };
+    (!bytes.is_empty()).then_some((mime, bytes))
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
 }
 
 fn looks_like_image(b: &[u8]) -> bool {
