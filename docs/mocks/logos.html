@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Stacks: logos</title>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+.light { --bg: #F7F8FA; --ink: #1A1D23; --soft: #596070; --line: #E0E4EA; --plate: #FFFFFF; --accent: #2B57C8; }
+.dark { --bg: #16181D; --ink: #E6E8EC; --soft: #9EA5B3; --line: #2A2E37; --plate: #1E2128; --accent: #8FB0F5; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 "Hanken Grotesk", system-ui, sans-serif; background: #F7F8FA; color: #1A1D23; }
+@media (prefers-color-scheme: dark) { body { background: #16181D; color: #E6E8EC; } }
+main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 60px; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 20px; }
+.card h2 { font-size: 17px; font-weight: 600; margin: 0 0 2px; }
+.card > p { margin: 0 0 10px; opacity: .75; font-size: 14px; min-height: 3em; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; border-radius: 10px; overflow: hidden; border: 1px solid #8884; }
+.side { background: var(--bg); color: var(--ink); }
+.big { display: grid; place-items: center; padding: 22px 0 16px; }
+.big svg { width: 84px; height: 84px; }
+.bar { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line); font-weight: 600; font-size: 18px; letter-spacing: -.01em; line-height: 1; }
+.bar svg { width: 22px; height: 22px; flex: none; }
+.bar .tiny { margin-left: auto; width: 16px; height: 16px; }
+</style>
+</head>
+<body>
+<main id="out"></main>
+<script>
+const A = 'var(--accent)', I = 'var(--ink)';
+const B = 'var(--bg)';
+const tile = `<rect width="32" height="32" rx="7.500" fill="${A}"/>`;
+const sPath = 'M25 7H11.500a4.500 4.500 0 0 0 0 9h9a4.500 4.500 0 0 1 0 9H7';
+const split = (top, mid, bot, w, c1, c2, c3) => `<g fill="none" stroke-width="${w}" stroke-linecap="round"><path d="${top}" stroke="${c1}"/><path d="${mid}" stroke="${c2}"/><path d="${bot}" stroke="${c3}"/></g>`;
+const T = 'M25 6.500H11.500A4.500 4.500 0 0 0 7 11', M = 'M11.500 16h9', Bt = 'M7 25.500h13.500A4.500 4.500 0 0 0 25 21';
+const logos = [
+  ['C1. As shown', 'The version you picked, for comparison: blue hooks, dark middle sheet.',
+    split(T, M, Bt, 4.4, A, I, A)],
+  ['C2. One colour', 'All three sheets in blue. Simpler, and the S reads more strongly as a letter.',
+    split(T, M, Bt, 4.4, A, A, A)],
+  ['C3. Dark with a blue sheet', 'Colours swapped: the mark sits closer to the wordmark, with one sheet picked out.',
+    split(T, M, Bt, 4.4, I, A, I)],
+  ['C4. Heavier', 'Thicker sheets and tighter gaps, for more presence at header and favicon size.',
+    split('M25.500 7H11.500A4.500 4.500 0 0 0 7 11.200', 'M12 16h8', 'M6.500 25h14A4.500 4.500 0 0 0 25 20.800', 5.4, A, I, A)],
+  ['C5. Soft hooks', 'Hooks barely curled and a longer middle sheet: reads as a pile first, an S second.',
+    split('M25 6.500H10.500A3.500 3.500 0 0 0 7 9.500', 'M10 16h12', 'M7 25.500h14.500A3.500 3.500 0 0 0 25 22.500', 4.4, A, I, A)],
+  ['C6. On a tile', 'Reversed out of a blue tile, as the favicon or home-screen icon for any of the above.',
+    `${tile}` + split('M22.500 8.500H13A3.500 3.500 0 0 0 9.500 12', 'M13 16h6', 'M9.500 23.500H19A3.500 3.500 0 0 0 22.500 20', 3.5, B, B, B)],
+];
+const svg = (g, c = '') => `<svg class="${c}" viewBox="0 0 32 32" aria-hidden="true">${g}</svg>`;
+const side = (g, t) => `<div class="side ${t}"><div class="big">${svg(g)}</div><div class="bar">${svg(g)}Stacks${svg(g, 'tiny')}</div></div>`;
+document.getElementById('out').innerHTML = logos.map(([n, d, g]) =>
+  `<div class="card"><h2>${n}</h2><p>${d}</p><div class="pair">${side(g, 'light')}${side(g, 'dark')}</div></div>`).join('');
+</script>
+</body>
+</html>

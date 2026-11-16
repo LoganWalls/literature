@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 /// (name, content type, contents). Set STACKS_WEB_DIR to serve them from a folder instead.
-const ASSETS: [(&str, &str, &str); 3] = [
+const ASSETS: [(&str, &str, &str); 4] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -35,6 +35,11 @@ const ASSETS: [(&str, &str, &str); 3] = [
         "style.css",
         "text/css; charset=utf-8",
         include_str!("../assets/web/style.css"),
+    ),
+    (
+        "favicon.svg",
+        "image/svg+xml",
+        include_str!("../assets/web/favicon.svg"),
     ),
 ];
 
@@ -156,6 +161,7 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
     };
     match (req.method().clone(), segs.as_slice()) {
         (Method::Get, []) => asset("index.html"),
+        (Method::Get, ["favicon.ico"]) => asset("favicon.svg"),
         (Method::Get, [name]) => asset(name),
         (Method::Get, ["api", "home"]) => data(home(lib)?),
         (Method::Get, ["api", "search"]) => data(search(lib, &param(query, "q"))?),
