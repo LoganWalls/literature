@@ -488,22 +488,39 @@ pub fn doctor(lib: &mut Library) -> Result<Vec<Check>> {
             .any(|x| x.contains(s))
     };
     if uses("mineru") {
-        let home_bin = std::env::var("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(".local/bin/mineru-kit"))
-            .ok();
-        let found = std::env::var("STACKS_MINERU")
-            .ok()
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| which(std::path::Path::new("mineru-kit")))
-            .or(home_bin.filter(|p| p.is_file()));
-        add(
-            "tool:mineru-kit",
-            found.is_some(),
-            found
-                .map(|p| p.display().to_string())
-                .unwrap_or("not found (uv tool install mineru)".into()),
-        );
+        let env_path = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let (ok, detail) = if let Some(bin) = env_path("STACKS_MINERU") {
+            let ok = std::path::Path::new(&bin).is_file();
+            (
+                ok,
+                format!("STACKS_MINERU={bin}{}", if ok { "" } else { " (missing)" }),
+            )
+        } else if let Some(proj) = env_path("STACKS_MINERU_PROJECT") {
+            let proj = std::path::PathBuf::from(proj);
+            let has_proj = proj.join("pyproject.toml").is_file();
+            let has_uv = which(std::path::Path::new("uv")).is_some();
+            let synced = proj.join(".venv/bin/mineru-kit").is_file();
+            let note = match (has_proj, has_uv, synced) {
+                (false, _, _) => " (no pyproject.toml)",
+                (_, false, _) => " (uv not on PATH)",
+                (_, _, false) => " (not synced yet; first conversion runs `uv sync`)",
+                _ => "",
+            };
+            (
+                has_proj && has_uv,
+                format!("{} via uv{note}", proj.display()),
+            )
+        } else {
+            match which(std::path::Path::new("mineru-kit")) {
+                Some(p) => (true, p.display().to_string()),
+                None => (
+                    false,
+                    "not found (set STACKS_MINERU_PROJECT=<stacks repo>/tools/mineru, or use `nix develop`)"
+                        .into(),
+                ),
+            }
+        };
+        add("tool:mineru", ok, detail);
     }
     if uses("defuddle") {
         let f = which(std::path::Path::new("npx"));

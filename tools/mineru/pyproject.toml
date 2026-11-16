@@ -1,0 +1,11 @@
+# Project-local MinerU environment used by converters/mineru.sh.
+# Set up with: uv sync --project tools/mineru   (the flake dev shell does this lazily)
+[project]
+name = "stacks-mineru"
+version = "0.1.0"
+description = "Pinned MinerU install for the stacks PDF converter"
+requires-python = ">=3.12,<3.13"
+dependencies = ["mineru[core]==4.2.2"]
+
+[tool.uv]
+package = false

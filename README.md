@@ -5,14 +5,14 @@ A local, single-user literature library. Papers (and later web pages) live in pl
 ## Setup
 
 ```bash
-nix develop                         # or install Rust (cargo) + poppler yourself
+nix develop                         # Rust, poppler, Node, uv; sets STACKS_MINERU_PROJECT
 cargo install --path crates/stacks-cli
-uv tool install mineru              # PDF -> markdown (local models; first run downloads them)
+uv sync --project tools/mineru      # optional: otherwise done on the first PDF conversion
 stacks init ~/Stacks && export STACKS_LIBRARY=~/Stacks
 stacks doctor
 ```
 
-Node.js (`npx`) is needed for the HTML converter (Defuddle).
+MinerU (PDF -> markdown) is pinned in `tools/mineru` (a uv project with a lockfile) and runs locally; its first run downloads models into the Hugging Face cache. Outside the dev shell, export `STACKS_MINERU_PROJECT=<this repo>/tools/mineru` (and have `uv` on PATH), or point `STACKS_MINERU` at a `mineru-kit` binary. Node.js (`npx`) is needed for the HTML converter (Defuddle).
 
 ## Usage
 

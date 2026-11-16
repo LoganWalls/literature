@@ -1,2 +1,3 @@
 /target
+/tools/mineru/.venv
 /tests/fixtures/private/

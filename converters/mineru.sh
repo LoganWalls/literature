@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
 # stacks converter: PDF -> markdown via MinerU (local).
 # Contract: mineru.sh <input.pdf> <out-dir>  => <out-dir>/content.md + <out-dir>/images/*
-# Override the MinerU binary with STACKS_MINERU (default: mineru-kit on PATH or ~/.local/bin).
+# MinerU lookup: $STACKS_MINERU (a mineru-kit binary), else $STACKS_MINERU_PROJECT
+# (a uv project such as <repo>/tools/mineru, run via `uv run --frozen`), else mineru-kit on PATH.
 set -euo pipefail
 in="$1"; out="$2"
 # Local processing only; never send usage telemetry.
 export MINERU_TELEMETRY_DISABLED=1
-mineru="${STACKS_MINERU:-$(command -v mineru-kit || echo "$HOME/.local/bin/mineru-kit")}"
-[ -x "$mineru" ] || { echo "mineru-kit not found (install: uv tool install mineru)" >&2; exit 127; }
+if [ -n "${STACKS_MINERU:-}" ]; then
+  [ -x "$STACKS_MINERU" ] || { echo "STACKS_MINERU=$STACKS_MINERU is not executable" >&2; exit 127; }
+  mineru=("$STACKS_MINERU")
+elif [ -n "${STACKS_MINERU_PROJECT:-}" ]; then
+  command -v uv >/dev/null || { echo "uv not found (needed for STACKS_MINERU_PROJECT)" >&2; exit 127; }
+  mineru=(uv run --project "$STACKS_MINERU_PROJECT" --frozen --quiet mineru-kit)
+elif command -v mineru-kit >/dev/null; then
+  mineru=(mineru-kit)
+else
+  echo "MinerU not found: set STACKS_MINERU_PROJECT=<stacks repo>/tools/mineru (nix develop does this) or STACKS_MINERU" >&2
+  exit 127
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/stacks-mineru.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-"$mineru" parse "$in" -o "$work/out" -p all -f zip ${STACKS_MINERU_ARGS:-} >&2
+"${mineru[@]}" parse "$in" -o "$work/out" -p all -f zip ${STACKS_MINERU_ARGS:-} >&2
 zip="$(find "$work/out" -name '*.zip' | head -n1)"
 [ -n "$zip" ] || { echo "MinerU produced no output" >&2; exit 1; }
 mkdir -p "$work/unz"

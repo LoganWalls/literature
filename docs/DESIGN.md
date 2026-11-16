@@ -136,7 +136,7 @@ arxiv-html = ["converters/defuddle.sh"] # same tool; stacks pre-processes the La
 timeout_secs = 3600
 ```
 
-Converters get `STACKS_SOURCE_URL`, `STACKS_LIBRARY` and `STACKS_CONVERTER` in their environment; stdout/stderr go to `.stacks/logs/<key>.<converter>.log`. Selection order per item: structured source (arXiv HTML) → primary original (pdf/html); if one fails the next is tried.
+Converters get `STACKS_SOURCE_URL`, `STACKS_LIBRARY` and `STACKS_CONVERTER` in their environment; stdout/stderr go to `.stacks/logs/<key>.<converter>.log`. Selection order per item: structured source (arXiv HTML) → primary original (pdf/html); if one fails the next is tried. MinerU itself is pinned in `tools/mineru/` (uv project + `uv.lock`); the adapter runs it via `uv run --project $STACKS_MINERU_PROJECT --frozen` (set by the flake dev shell), or a binary from `STACKS_MINERU`.
 
 arXiv HTML pre-processing (Rust, before the converter): `<object data=…svg>` figures → `<img>`, links and `<math alttext>` inside headings unwrapped (extractors drop them), abstract heading promoted from h6 to h2.
 
