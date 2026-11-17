@@ -33,7 +33,7 @@ function href(r) {
   return '#/' + (r.read ? 'read/' + encodeURIComponent(r.read) : '') + (qs ? '?' + qs : '');
 }
 function go(r, replace) {
-  if (replace) { history.replaceState(null, '', href(r)); render(); } else if (location.hash !== href(r)) location.hash = href(r); else render();
+  if (replace) { history.replaceState(history.state, '', href(r)); render(); } else if (location.hash !== href(r)) location.hash = href(r); else render();
 }
 const withItem = (key) => href({ ...route(), item: key, ref: null });
 const tagHref = (tag) => href({ q: '#' + tag + ' ' });
@@ -319,9 +319,12 @@ async function showReader(r, mine) {
   art.querySelectorAll('table').forEach((t) => { const w = document.createElement('div'); w.className = 'table-wrap'; t.replaceWith(w); w.append(t); });
   art.querySelectorAll('a[href^="http"]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
   if (r.hl) highlight(art, r.hl);
-  aim(r, true);
+  // Coming back to a reader left for a search returns to the place it was left at.
+  const y = history.state?.y;
+  const place = () => { aim(r, true); if (y != null) scrollTo(0, y); };
+  place();
   // Typesetting changes line heights, so find the target again afterwards.
-  typeset(art)?.then(() => { if (mine === seq && r.s) aim(r, true); });
+  typeset(art)?.then(() => { if (mine === seq && (r.s || y != null)) place(); });
 }
 
 // Scroll the reader to the requested section, then to the first match in or after it.
@@ -483,11 +486,26 @@ q.addEventListener('input', () => {
   $('#clear').hidden = !q.value;
   tagRow();
   clearTimeout(typing);
-  typing = setTimeout(() => go({ q: q.value }, !route().read), 120);
+  typing = setTimeout(() => {
+    if (!q.value.trim()) { if (!leaveSearch() && !route().read) go({ q: q.value }, true); return; }
+    if (!route().read) return go({ q: q.value }, true);
+    // A search from the reader is a new history entry that remembers the reading position.
+    history.replaceState({ ...history.state, y: scrollY }, '');
+    go({ q: q.value });
+    history.replaceState({ fromReader: true }, '');
+  }, 120);
 });
 q.addEventListener('focus', tagRow);
 q.addEventListener('blur', () => setTimeout(tagRow, 150));
-$('#clear').onclick = () => { q.value = ''; go({}); q.focus(); };
+$('#clear').onclick = () => { q.value = ''; if (!leaveSearch()) { go({}); q.focus(); } };
+// Leaving a search started from the reader goes back to the reader; false for any other search.
+function leaveSearch() {
+  if (!history.state?.fromReader || route().read) return false;
+  clearTimeout(typing);
+  q.blur();
+  history.back();
+  return true;
+}
 $('#tagrow').addEventListener('click', (e) => {
   const sug = e.target.closest('[data-sug]')?.dataset.sug;
   if (!sug) return;
@@ -504,7 +522,10 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   const field = /INPUT|TEXTAREA/.test(document.activeElement.tagName);
-  if (e.key === 'Escape') { if (field) document.activeElement.blur(); else closeSheet(); }
+  if (e.key === 'Escape') {
+    if (document.activeElement === q && leaveSearch()) return;
+    if (field) document.activeElement.blur(); else closeSheet();
+  }
   if (e.key === '/' && !field) { e.preventDefault(); q.focus(); q.select(); }
 });
 addEventListener('hashchange', render);
