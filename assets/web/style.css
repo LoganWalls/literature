@@ -107,10 +107,12 @@ a.hit:hover { background: var(--tint); box-shadow: 0 0 0 6px var(--tint); }
 body.open { overflow: hidden; }
 body.open #sheet { transform: none; }
 body.open #scrim { opacity: 1; pointer-events: auto; }
-.close { position: sticky; top: 12px; float: right; margin: 12px 12px 0 0; z-index: 2; border: 1px solid var(--line2); background: var(--plate); border-radius: 10px; padding: 4px 14px; font-weight: 500; }
-.d-fig { margin: 0; background: var(--bg); padding: 28px 28px 12px; clear: both; }
+.close { position: sticky; top: 8px; float: right; margin: 8px 8px -40px 0; width: 32px; height: 32px; z-index: 2; display: grid; place-items: center; padding: 0; border: 1px solid var(--line2); background: var(--plate); color: var(--soft); border-radius: 50%; }
+.close:hover { color: var(--ink); border-color: var(--soft); }
+.close svg { width: 14px; height: 14px; }
+.d-fig { margin: 0; background: var(--bg); padding: 48px 28px 12px; clear: both; }
 .d-fig figcaption { font-size: 13.5px; color: var(--soft); padding: 10px 0 4px; }
-.d-nofig { clear: both; height: 44px; }
+.d-nofig { clear: both; height: 40px; }
 .d-head, .d-controls, .d-sec, .d-note { padding: 0 28px; }
 .d-title { font-weight: 600; font-size: 26px; line-height: 1.2; letter-spacing: -.01em; margin: 22px 0 8px; overflow-wrap: anywhere; }
 .d-authors { margin: 0; }
@@ -236,7 +238,7 @@ code { font: 14px var(--mono); }
   .res .by { font-size: 13.5px; }
   .hit { font-size: 14.5px; }
   #sheet { width: min(540px, 100%); }
-  .d-fig { padding: 24px 24px 10px; }
+  .d-fig { padding: 48px 24px 10px; }
   .d-head, .d-controls, .d-sec, .d-note { padding: 0 24px; }
   .d-title { font-size: 22px; margin-top: 18px; }
   .d-sec { margin-top: 22px; }
@@ -270,7 +272,7 @@ code { font: 14px var(--mono); }
   .queue .plate h3 { font-size: 15.5px; }
   .res { grid-template-columns: 84px minmax(0, 1fr); gap: 12px; }
   #sheet { width: 100%; transform: translateY(102%); border-left: 0; }
-  .d-fig { padding: 16px 16px 8px; }
+  .d-fig { padding: 48px 16px 8px; }
   .d-head, .d-controls, .d-sec, .d-note { padding: 0 16px; }
   .d-title { font-size: 23px; }
   .reader { line-height: 1.62; }
