@@ -1,6 +1,7 @@
 // stacks web UI. No build step: plain DOM against the JSON API in src/web.rs.
 // Routes live in the hash: #/ (home), #/?q=... (search), #/read/<key>?s=<section>&hl=<terms>
-// (reader); &item=<key> on any of them opens the detail sheet.
+// (reader); &item=<key> on any of them opens the detail sheet, and &ref=<id> in the reader opens
+// it for the reference list entry with that id.
 'use strict';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -23,18 +24,18 @@ function route() {
   const [path, qs = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const p = new URLSearchParams(qs);
   const read = path.startsWith('read/') ? decodeURIComponent(path.slice(5)) : null;
-  return { read, q: p.get('q') || '', item: p.get('item'), s: p.get('s'), hl: p.get('hl') };
+  return { read, q: p.get('q') || '', item: p.get('item'), ref: read && p.get('ref'), s: p.get('s'), hl: p.get('hl') };
 }
 function href(r) {
   const p = new URLSearchParams();
-  for (const k of ['q', 'item', 's', 'hl']) if (r[k]) p.set(k, r[k]);
+  for (const k of ['q', 'item', 'ref', 's', 'hl']) if (r[k]) p.set(k, r[k]);
   const qs = p.toString();
   return '#/' + (r.read ? 'read/' + encodeURIComponent(r.read) : '') + (qs ? '?' + qs : '');
 }
 function go(r, replace) {
   if (replace) { history.replaceState(null, '', href(r)); render(); } else if (location.hash !== href(r)) location.hash = href(r); else render();
 }
-const withItem = (key) => href({ ...route(), item: key });
+const withItem = (key) => href({ ...route(), item: key, ref: null });
 const tagHref = (tag) => href({ q: '#' + tag + ' ' });
 
 // ---------- state ----------
@@ -43,6 +44,7 @@ let home = null;        // last /api/home response (also the tag list for sugges
 let shown = null;       // what #main shows: 'home', 'q:<query>' or 'read:<key>'
 let seq = 0;            // drops responses that arrive after a newer request
 let sheetKey = null, sheetSeq = 0, detail = null;
+let aimedAt = null;      // the reader position last scrolled to, so other route changes keep the place
 let pushedSheet = false; // the sheet was opened by a navigation we can go back from
 let lastList = '';      // the search to return to from the reader
 
@@ -72,7 +74,7 @@ async function render() {
   } else if (r.read) aim(r);
   if (!r.read) lastList = r.q;
   tagRow();
-  showSheet(r.item);
+  showSheet(r);
 }
 const refresh = () => { shown = null; return render(); };
 
@@ -154,19 +156,32 @@ function tagRow() {
 }
 
 // ---------- detail sheet ----------
-async function showSheet(key) {
-  const sheet = $('#sheet');
-  document.body.classList.toggle('open', !!key);
-  sheet.inert = !key;
-  document.querySelectorAll('.plate').forEach((p) => p.setAttribute('aria-current', p.dataset.key === key));
-  if (!key) { sheetKey = null; return; }
+async function showSheet(r) {
+  const sheet = $('#sheet'), open = !!(r.item || r.ref);
+  const key = r.item || (r.ref && `ref:${r.read}#${r.ref}`);
+  document.body.classList.toggle('open', open);
+  sheet.inert = !open;
+  document.querySelectorAll('.plate').forEach((p) => p.setAttribute('aria-current', p.dataset.key === r.item));
+  if (!open) { sheetKey = null; return; }
   if (key === sheetKey) return;
   sheetKey = key;
   const mine = ++sheetSeq;
   $('#detail').innerHTML = '';
   sheet.scrollTop = 0;
   try {
-    const d = await api('/api/items/' + encodeURIComponent(key));
+    if (r.ref) {
+      detail = null;
+      const entry = document.getElementById(r.ref)?.closest('.footnote-definition, li');
+      if (!entry) throw new Error('That reference is not in this document.');
+      const ref = readRef(entry);
+      const found = await api(`/api/lookup?text=${encodeURIComponent(ref.text)}&title=${encodeURIComponent(ref.c?.title || '')}&year=${ref.year || ''}`);
+      if (mine !== sheetSeq) return;
+      // A reference to something in the library shows its entry, not the reference text.
+      if (found.key) go({ ...route(), ref: null, item: found.key }, true);
+      else drawRef(ref, found);
+      return;
+    }
+    const d = await api('/api/items/' + encodeURIComponent(r.item));
     if (mine === sheetSeq) drawDetail(d);
   } catch (e) {
     if (mine === sheetSeq) $('#detail').innerHTML = `<div class="d-nofig"></div><p class="error">${esc(e.message)}</p>`;
@@ -212,6 +227,39 @@ function drawDetail(d) {
     </dl></section>`;
 }
 
+// A reference list entry, cleaned of its label and ids, split into parts when it reads as a citation.
+function readRef(entry) {
+  const copy = entry.cloneNode(true);
+  const label = copy.querySelector('.footnote-definition-label')?.textContent.trim();
+  copy.querySelectorAll('.footnote-definition-label').forEach((n) => n.remove());
+  copy.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+  const text = copy.textContent.replace(/\s+/g, ' ').trim();
+  const c = copy.querySelectorAll('p, li, div').length <= 1 && splitCitation(text);
+  return { copy, label, text, c, year: text.match(/\b(?:1[89]|20)\d\d(?=[a-z]?\b)/g)?.pop() }; // the last: page numbers come before it
+}
+const linkify = (html) => html.replace(/https?:\/\/[^\s<]*[^\s<.,)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+
+// The sheet for a reference that is not in the library: what the reference list says.
+function drawRef(ref, ids) {
+  const { c } = ref;
+  const link = (url, text) => `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">${text}</a>`;
+  const id = ids.arxiv || ids.doi;
+  const body = document.createElement('div');
+  body.replaceChildren(...ref.copy.childNodes);
+  body.querySelectorAll('a[href^="http"]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+  $('#detail').innerHTML = `
+    <div class="d-nofig"></div>
+    <header class="d-head">
+      <h2 class="d-title">${c ? esc(c.title) : ref.label ? `Note ${esc(ref.label)}` : 'Note'}</h2>
+      ${c ? `<p class="d-authors">${esc(c.authors)}</p>${c.pub ? `<p class="d-cite">${linkify(esc(c.pub))}</p>` : ''}` : ''}
+    </header>
+    ${c || id ? `<p class="d-note">Not in your library${id ? `. Add it from a terminal with <code>stacks add ${esc(id)}</code>` : ''}.</p>` : ''}
+    ${id ? `<div class="d-controls"><div class="d-actions">
+      ${ids.arxiv ? link('https://arxiv.org/abs/' + ids.arxiv, 'Open on arXiv') : ''}${ids.doi ? link('https://doi.org/' + ids.doi, 'Open DOI') : ''}
+    </div></div>` : ''}
+    <section class="d-sec d-ref">${c || id ? '<h3>Reference</h3>' : ''}${body.innerHTML}</section>`;
+}
+
 // A change made in the sheet: post it, redraw the sheet, refresh what is behind it.
 async function change(action, body) {
   try {
@@ -244,8 +292,8 @@ $('#detail').addEventListener('keydown', (e) => {
 });
 
 function closeSheet() {
-  if (!route().item) return;
-  if (pushedSheet) { pushedSheet = false; history.back(); } else go({ ...route(), item: null }, true);
+  if (!route().item && !route().ref) return;
+  if (pushedSheet) { pushedSheet = false; history.back(); } else go({ ...route(), item: null, ref: null }, true);
 }
 $('#scrim').onclick = closeSheet;
 $('.close').onclick = closeSheet;
@@ -271,18 +319,22 @@ async function showReader(r, mine) {
   art.querySelectorAll('table').forEach((t) => { const w = document.createElement('div'); w.className = 'table-wrap'; t.replaceWith(w); w.append(t); });
   art.querySelectorAll('a[href^="http"]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
   if (r.hl) highlight(art, r.hl);
-  aim(r);
+  aim(r, true);
   // Typesetting changes line heights, so find the target again afterwards.
-  typeset(art)?.then(() => { if (mine === seq && r.s) aim(r); });
+  typeset(art)?.then(() => { if (mine === seq && r.s) aim(r, true); });
 }
 
 // Scroll the reader to the requested section, then to the first match in or after it.
-function aim(r) {
+// Only a new reader position scrolls; opening or closing the sheet keeps the place.
+function aim(r, force) {
   const art = $('.reader');
   if (!art) return;
   $('#details').href = withItem(r.read);
+  const at = [r.read, r.s, r.hl].join('|');
+  if (!force && at === aimedAt) return;
+  aimedAt = at;
   const head = r.s && document.getElementById('s' + r.s);
-  if (!head) { if (!r.item) scrollTo(0, 0); return; }
+  if (!head) { if (!r.item && !r.ref) scrollTo(0, 0); return; }
   const hit = [...art.querySelectorAll('mark')].find((m) => head.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
   (hit || head).scrollIntoView({ block: hit ? 'center' : 'start' });
 }
@@ -338,14 +390,18 @@ main.addEventListener('click', (e) => {
     const open = $('.toc').classList.toggle('show');
     $('#toc-btn').setAttribute('aria-expanded', open);
   }
-  // In-document links (footnotes) must not replace the route in the hash.
-  const a = e.target.closest('.reader a[href^="#"]');
+  // In-document links must not replace the route in the hash. A link to a reference list entry
+  // (or footnote) opens it in the sheet; any other in-document link scrolls to its target.
+  const a = refLink(e);
   if (a) {
     e.preventDefault();
-    // Without hover, the first tap shows the reference and the second jumps to it.
-    if (!canHover.matches && citeFor !== a && showCite(a)) return;
     hideCite();
-    document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.scrollIntoView({ block: 'center' });
+    const id = decodeURIComponent(a.getAttribute('href').slice(1));
+    if (!refEntry(a)) { document.getElementById(id)?.scrollIntoView({ block: 'center' }); return; }
+    const r = route();
+    // Replace an open sheet rather than stacking one history entry per reference.
+    if (!r.item && !r.ref) pushedSheet = true;
+    go({ ...r, item: null, ref: id }, !!(r.item || r.ref));
   }
 });
 
@@ -357,17 +413,16 @@ cite.setAttribute('role', 'tooltip');
 document.body.append(cite);
 let citeFor = null, citeTimer;
 const refLink = (e) => e.target.closest?.('.reader a[href^="#"]');
+// The reference list entry or footnote a link points to, if it points to one.
+const refEntry = (a) => document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.closest('.footnote-definition, li');
 function showCite(a) {
   clearTimeout(citeTimer);
   if (citeFor === a) return true;
-  const entry = document.getElementById(decodeURIComponent(a.getAttribute('href').slice(1)))?.closest('.footnote-definition, li');
+  const entry = refEntry(a);
   if (!entry) return false;
-  const copy = entry.cloneNode(true);
-  copy.querySelectorAll('.footnote-definition-label').forEach((n) => n.remove());
-  copy.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
-  const c = copy.querySelectorAll('p, li, div').length <= 1 && splitCitation(copy.textContent);
+  const { c, copy } = readRef(entry);
   if (c) {
-    const pub = esc(c.pub).replace(/https?:\/\/[^\s<]*[^\s<.,)]/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+    const pub = linkify(esc(c.pub));
     cite.innerHTML = `<p class="c-title">${esc(c.title)}</p><p>${esc(c.authors)}</p>${pub ? `<p class="c-pub">${pub}</p>` : ''}`;
   } else cite.replaceChildren(...copy.childNodes);
   cite.hidden = false;

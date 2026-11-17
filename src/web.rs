@@ -3,6 +3,7 @@
 //! must be JSON posts, which a page on another origin cannot send without a CORS preflight.
 
 use crate::error::{Code, Result};
+use crate::ident;
 use crate::index::{Hit, Query};
 use crate::library::{Library, CONTENT, NOTES};
 use crate::meta::{Meta, Name};
@@ -165,6 +166,12 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
         (Method::Get, [name]) => asset(name),
         (Method::Get, ["api", "home"]) => data(home(lib)?),
         (Method::Get, ["api", "search"]) => data(search(lib, &param(query, "q"))?),
+        (Method::Get, ["api", "lookup"]) => data(lookup(
+            lib,
+            &param(query, "text"),
+            &param(query, "title"),
+            param(query, "year").parse().ok(),
+        )?),
         (Method::Get, ["api", "items", key]) => data(detail(lib, item_key(lib, key)?)?),
         (Method::Get, ["api", "items", key, "content"]) => data(content(lib, item_key(lib, key)?)?),
         (Method::Post, ["api", "items", key, action]) => {
@@ -532,6 +539,22 @@ fn detail(lib: &Library, key: &str) -> Result<Json> {
         "added": m.stacks.added,
         "needs_review": m.stacks.needs_review,
     }))
+}
+
+/// A reference from a paper's reference list: its DOI and arXiv id, if the text gives them,
+/// and the library item it names, if any (matched as `add` matches duplicates).
+fn lookup(lib: &Library, text: &str, title: &str, year: Option<i64>) -> Result<Json> {
+    let (doi, arxiv) = ident::sniff(text);
+    let arxiv = arxiv
+        .or_else(|| doi.as_deref().and_then(ident::arxiv_from_doi))
+        .or_else(|| {
+            let url = re!(r"(?i)arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5})").captures(text)?;
+            Some(url[1].to_string())
+        });
+    let key = lib
+        .index
+        .find_paper(doi.as_deref(), arxiv.as_deref(), title, year)?;
+    Ok(json!({ "key": key, "doi": doi, "arxiv": arxiv }))
 }
 
 fn content(lib: &Library, key: &str) -> Result<Json> {
