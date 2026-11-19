@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::ident::{arxiv_doi, norm_title, normalize_url};
-use crate::meta::{Kind, Meta};
+use crate::meta::{Kind, Meta, Status};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -14,8 +14,7 @@ const VERSION: i32 = 3;
 
 const SCHEMA: &str = r#"
 DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS ids; DROP TABLE IF EXISTS tags;
-DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS kv; DROP TABLE IF EXISTS authors;
-DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS sections; DROP TABLE IF EXISTS jobs;
+DROP TABLE IF EXISTS fts;
 CREATE TABLE items (
   id TEXT PRIMARY KEY, kind TEXT, title TEXT, norm_title TEXT, year INTEGER, authors TEXT,
   added TEXT, status TEXT, needs_review INTEGER,
@@ -58,8 +57,6 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
     #[serde(skip)]
-    pub cover_chosen: bool,
-    #[serde(skip)]
     pub venue: Option<String>,
     #[serde(skip)]
     pub lede: Option<String>,
@@ -77,23 +74,24 @@ pub struct Query {
     /// Items must have each tag or one of its children.
     pub tags: Vec<String>,
     pub not_tags: Vec<String>,
-    pub kind: Option<String>,
+    pub kind: Option<Kind>,
     pub year_from: Option<i64>,
     pub year_to: Option<i64>,
     pub needs_review: bool,
     /// Only items without a chosen cover figure (`[stacks] cover`).
     pub no_cover: bool,
-    /// Only items with no stored file: papers still waiting for their PDF.
+    /// Only papers with no stored file: waiting for their PDF.
     pub waiting: bool,
     /// Any of these conversion statuses.
-    pub status: Vec<String>,
+    pub status: Vec<Status>,
     /// Strings put around matched terms in snippets (default `[` and `]`).
     pub marks: Option<(String, String)>,
     /// 0 = no limit.
     pub limit: usize,
 }
 
-/// `tags.tag` is the tag or one of its children (`status` matches `status/read`).
+/// `tags.tag` is the tag or one of its children (`status` matches `status/read`). The argument
+/// must have no trailing `/`: see [`tag_arg`].
 const HAS_TAG: &str =
     "EXISTS (SELECT 1 FROM tags t WHERE t.item_id = i.id AND instr(t.tag || '/', ? || '/') = 1)";
 
@@ -278,6 +276,16 @@ impl Index {
         )
     }
 
+    /// How many items are queued for conversion or being converted.
+    pub fn queued(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE status IN ('pending', 'running')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     /// Keys with this conversion status, oldest first.
     pub fn with_status(&self, status: &str) -> Result<Vec<String>> {
         self.strings(
@@ -291,7 +299,7 @@ impl Index {
             "SELECT tag, COUNT(*) FROM tags WHERE ?1 IS NULL OR instr(tag || '/', ?1 || '/') = 1
              GROUP BY tag ORDER BY tag",
         )?;
-        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = st.query_map([prefix.map(tag_arg)], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -299,7 +307,7 @@ impl Index {
         let mut sql = String::from(
             "SELECT i.id, i.title, i.authors, i.year, i.kind, i.status, i.needs_review,
                (SELECT group_concat(tag, ' ') FROM tags t WHERE t.item_id = i.id),
-               i.cover, i.cover_chosen, i.venue, i.lede",
+               i.cover, i.venue, i.lede",
         );
         let mut args: Vec<Value> = Vec::new();
         let text = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -316,15 +324,15 @@ impl Index {
         }
         for t in &q.tags {
             sql += &format!(" AND {HAS_TAG}");
-            args.push(t.clone().into());
+            args.push(tag_arg(t).into());
         }
         for t in &q.not_tags {
             sql += &format!(" AND NOT {HAS_TAG}");
-            args.push(t.clone().into());
+            args.push(tag_arg(t).into());
         }
         if let Some(k) = &q.kind {
             sql += " AND i.kind = ?";
-            args.push(k.clone().into());
+            args.push(k.as_str().to_string().into());
         }
         if let Some(y) = q.year_from {
             sql += " AND i.year >= ?";
@@ -341,11 +349,12 @@ impl Index {
             sql += " AND NOT i.cover_chosen";
         }
         if q.waiting {
-            sql += " AND NOT EXISTS (SELECT 1 FROM ids f WHERE f.item_id = i.id AND f.scheme = 'sha256')";
+            sql += " AND i.kind = 'paper'
+                     AND NOT EXISTS (SELECT 1 FROM ids f WHERE f.item_id = i.id AND f.scheme = 'sha256')";
         }
         if !q.status.is_empty() {
             sql += &format!(" AND i.status IN ({})", vec!["?"; q.status.len()].join(","));
-            args.extend(q.status.iter().map(|s| s.clone().into()));
+            args.extend(q.status.iter().map(|s| s.as_str().to_string().into()));
         }
         sql += if text.is_some() {
             " ORDER BY score"
@@ -375,11 +384,10 @@ impl Index {
                         .map(|t| t.split(' ').map(str::to_string).collect())
                         .unwrap_or_default(),
                     cover: r.get(8)?,
-                    cover_chosen: r.get::<_, Option<bool>>(9)?.unwrap_or(false),
-                    venue: r.get(10)?,
-                    lede: r.get(11)?,
-                    snippet: r.get(12)?,
-                    score: r.get::<_, Option<f64>>(13)?.map(|s| -s),
+                    venue: r.get(9)?,
+                    lede: r.get(10)?,
+                    snippet: r.get(11)?,
+                    score: r.get::<_, Option<f64>>(12)?.map(|s| -s),
                 })
             })
             .map_err(bad_query)?;
@@ -409,6 +417,11 @@ fn lede(abstract_: &str) -> String {
         true => format!("{}…", crate::util::head(first, 240).trim_end()),
         false => first.to_string(),
     }
+}
+
+/// A tag filter as typed: `project/` means the same as `project`.
+fn tag_arg(t: &str) -> String {
+    t.trim().trim_end_matches('/').to_string()
 }
 
 /// Quote each term so punctuation can't break FTS5 syntax; a trailing `*` stays a prefix query.

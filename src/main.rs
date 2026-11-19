@@ -1,10 +1,12 @@
 use clap::{Args, Parser, Subcommand};
-use serde_json::{json, Value as Json};
+use serde_json::json;
+use stacks::export::{self, Format};
 use stacks::index::Query;
 use stacks::ingest::{self, AddOptions};
-use stacks::library::{AGENTS_MD, CONTENT, META, NOTES};
+use stacks::library::{AGENTS_MD, NOTES};
+use stacks::meta::{Conversion, Kind, Status};
 use stacks::ops::{self, ReadOpts};
-use stacks::{export, extension, worker, Library, Result};
+use stacks::{extension, worker, Code, Error, Library, Result};
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,8 +14,9 @@ use std::time::Duration;
 /// stacks — a local literature library for agents and humans.
 ///
 /// Items live in folders (items/<citekey>/ with meta.toml, original.pdf, content.md, notes.md);
-/// a SQLite index under .stacks/ powers search. Commands print JSON, except read, note, path,
-/// export and guide, which print text. Errors are JSON on stderr: {"error": {"code", "message"}}.
+/// a SQLite index under .stacks/ powers search. Commands print JSON, except read, note, export
+/// and guide, which print text. Errors are JSON on stderr: {"error": {"code", "message"}}.
+/// `stacks guide` prints the guide for agents.
 #[derive(Parser)]
 #[command(name = "stacks", version, max_term_width = 100)]
 struct Cli {
@@ -28,20 +31,20 @@ struct Cli {
 enum Cmd {
     /// Create a new library
     Init { path: Option<PathBuf> },
-    /// Add a paper (DOI, arXiv id/URL, paper URL, local PDF) or a web page / post (URL, saved HTML)
+    /// Add a paper (DOI, arXiv id/URL, paper URL, local PDF) or a web page (URL, saved HTML)
     Add(AddArgs),
     /// Store a file (or a fresh download of a URL) in an item, as a version or the primary original
     Attach {
         key: String,
         file_or_url: String,
+        /// A short name for this version, e.g. "published" or "arxiv-v1"
         #[arg(long)]
         label: Option<String>,
         /// Make this the primary original (the old one becomes a version)
         #[arg(long)]
         primary: bool,
-        /// Wait for reconversion to finish
-        #[arg(long)]
-        wait: bool,
+        #[command(flatten)]
+        wait: WaitArgs,
     },
     /// Full-text search (title, authors, abstract, tags, notes, content) with filters
     Search(SearchArgs),
@@ -51,12 +54,6 @@ enum Cmd {
     Show { key: String },
     /// Print content.md, or selected sections of it
     Read(ReadArgs),
-    /// Print a path: dir | content | original | notes | meta
-    Path {
-        key: String,
-        #[arg(default_value = "dir")]
-        what: String,
-    },
     /// Add or remove tags (hierarchical with '/', e.g. status/to-read)
     Tag {
         #[command(subcommand)]
@@ -71,10 +68,10 @@ enum Cmd {
     Note {
         key: String,
         /// Append a paragraph ('-' reads stdin)
-        #[arg(long, conflicts_with = "set")]
+        #[arg(long, conflicts_with = "set", allow_hyphen_values = true)]
         append: Option<String>,
         /// Replace the notes entirely ('-' reads stdin)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         set: Option<String>,
     },
     /// Set a metadata field: title, author ("Family, Given; ..."), issued (YYYY[-MM[-DD]]),
@@ -102,31 +99,30 @@ enum Cmd {
         /// Only items with this tag or its children (repeatable, AND)
         #[arg(long = "tag", short = 't', conflicts_with = "keys")]
         tags: Vec<String>,
-        #[arg(long, conflicts_with = "keys")]
-        kind: Option<String>,
-        /// bibtex | csl-json
-        #[arg(long, short = 'f', default_value = "bibtex")]
-        format: String,
+        #[arg(long, value_enum, conflicts_with = "keys")]
+        kind: Option<Kind>,
+        #[arg(long, short = 'f', value_enum, default_value_t = Format::Bibtex)]
+        format: Format,
         /// Write to a file instead of stdout
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
     },
-    /// Print the agent guide (AGENTS.md): workflows and conventions for using stacks
+    /// Print the guide for agents: workflows and conventions for using stacks
     Guide,
-    /// Show the conversion queue: pending, running and failed items
-    Jobs,
     /// Convert the queued items in the foreground; exits when the queue is empty
     Worker,
     /// Queue items for conversion again
     Reconvert {
         #[arg(required_unless_present_any = ["all", "failed"])]
         keys: Vec<String>,
+        /// Every item that has something to convert
         #[arg(long, conflicts_with = "keys")]
         all: bool,
+        /// Every item whose last conversion failed
         #[arg(long, conflicts_with = "keys")]
         failed: bool,
-        #[arg(long)]
-        wait: bool,
+        #[command(flatten)]
+        wait: WaitArgs,
     },
     /// Rebuild the index from the item folders
     Reindex,
@@ -142,9 +138,6 @@ enum Cmd {
         /// Folder to write the extension to (default: a per-user data folder)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Browser to open (macOS: app name such as "Brave Browser"; elsewhere: its command)
-        #[arg(long)]
-        browser: Option<String>,
         /// Only write the files; open nothing
         #[arg(long)]
         no_open: bool,
@@ -159,12 +152,8 @@ struct AddArgs {
     /// Tag(s) to apply (repeatable)
     #[arg(long = "tag", short = 't')]
     tags: Vec<String>,
-    /// Block until conversion finishes
-    #[arg(long)]
-    wait: bool,
-    /// Max seconds to wait with --wait
-    #[arg(long, requires = "wait")]
-    timeout: Option<u64>,
+    #[command(flatten)]
+    wait: WaitArgs,
     /// Don't convert to markdown
     #[arg(long)]
     no_convert: bool,
@@ -178,6 +167,16 @@ struct AddArgs {
 }
 
 #[derive(Args)]
+struct WaitArgs {
+    /// Block until conversion finishes; exit with 1 if it failed
+    #[arg(long)]
+    wait: bool,
+    /// Max seconds to wait with --wait
+    #[arg(long, requires = "wait")]
+    timeout: Option<u64>,
+}
+
+#[derive(Args)]
 struct SearchArgs {
     /// Search terms (all must match; append * for prefix)
     query: Vec<String>,
@@ -187,9 +186,8 @@ struct SearchArgs {
     /// Exclude items with this tag or its children
     #[arg(long = "not-tag")]
     not_tags: Vec<String>,
-    /// paper | web | post | other
-    #[arg(long)]
-    kind: Option<String>,
+    #[arg(long, value_enum)]
+    kind: Option<Kind>,
     /// Year or range: 2020, 2018..2022, 2020.., ..2015
     #[arg(long)]
     year: Option<String>,
@@ -202,9 +200,10 @@ struct SearchArgs {
     /// Only papers still waiting for their PDF (items with no stored file)
     #[arg(long)]
     waiting: bool,
-    /// Conversion status: none | pending | running | done | failed
-    #[arg(long)]
-    status: Option<String>,
+    /// Conversion status (repeatable, any of them): `--status pending --status running
+    /// --status failed` is the conversion queue
+    #[arg(long, value_enum)]
+    status: Vec<Status>,
     /// Treat the query as raw FTS5 syntax (OR, NEAR, "phrases", column filters, ...)
     #[arg(long)]
     raw: bool,
@@ -215,17 +214,15 @@ struct SearchArgs {
 #[derive(Args)]
 struct ReadArgs {
     key: String,
-    /// Section number like 3.2, outline ordinal like #5, or exact heading (repeatable / comma separated)
+    /// Section number like 3.2, outline ordinal like #5, or heading text (the exact heading,
+    /// else the first containing it); repeatable or comma separated
     #[arg(long, short = 's')]
     section: Vec<String>,
-    /// The section whose heading matches this text
-    #[arg(long)]
-    heading: Option<String>,
     /// Outline ordinal range a..b (from `show`)
     #[arg(long)]
     range: Option<String>,
     /// Line range a..b of content.md
-    #[arg(long, conflicts_with_all = ["section", "heading", "range"])]
+    #[arg(long, conflicts_with_all = ["section", "range"])]
     lines: Option<String>,
     /// Include the TOML frontmatter
     #[arg(long)]
@@ -239,10 +236,29 @@ enum TagOp {
 }
 
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
-        eprintln!("{}", json!({ "error": e }));
-        std::process::exit(e.code.exit_code());
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        use clap::error::ErrorKind::*;
+        // Help asked for goes to stdout; help shown because a command is missing, to stderr.
+        if matches!(
+            e.kind(),
+            DisplayHelp | DisplayVersion | DisplayHelpOnMissingArgumentOrSubcommand
+        ) {
+            e.exit();
+        }
+        let message = e.render().to_string();
+        fail(&Error::new(
+            Code::InvalidInput,
+            message.trim_start_matches("error: ").trim_end(),
+        ))
+    });
+    if let Err(e) = run(cli) {
+        fail(&e);
     }
+}
+
+fn fail(e: &Error) -> ! {
+    eprintln!("{}", json!({ "error": e }));
+    std::process::exit(e.code.exit_code());
 }
 
 fn print_json(value: impl serde::Serialize) {
@@ -261,8 +277,8 @@ fn parse_range(s: &str) -> Result<(Option<usize>, Option<usize>)> {
     let num = |x: &str| match x.trim() {
         "" => Ok(None),
         x => x.parse().map(Some).map_err(|_| {
-            stacks::Error::new(
-                stacks::Code::InvalidInput,
+            Error::new(
+                Code::InvalidInput,
                 format!("bad range '{s}' (use a..b, a.., ..b or a)"),
             )
         }),
@@ -282,15 +298,40 @@ fn stdin_or(v: String) -> Result<String> {
     Ok(s)
 }
 
-fn spawn_worker(lib: &Library) -> Result<()> {
-    worker::spawn(lib, &std::env::current_exe()?)
+/// Start the worker for whatever was queued and, with `--wait`, wait for each item.
+/// Returns whether a conversion that was waited for failed.
+fn convert(lib: &Library, items: &mut [(&str, &mut Conversion)], w: &WaitArgs) -> Result<bool> {
+    for (_, c) in items.iter() {
+        worker::start(lib, c)?;
+    }
+    if !w.wait {
+        return Ok(false);
+    }
+    let timeout = w.timeout.map(Duration::from_secs);
+    for (key, c) in items.iter_mut() {
+        **c = worker::wait(lib, key, timeout)?.stacks.conversion;
+    }
+    Ok(items.iter().any(|(_, c)| c.status == Status::Failed))
+}
+
+/// Exit with 1 after the result was printed, when a conversion waited for failed.
+fn exit_if(failed: bool) {
+    if failed {
+        std::process::exit(Code::Converter.exit_code());
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
     let root = Library::discover(cli.library.as_deref());
+    // Items whose folder can't be read drop out of the index; say so on every command.
     let open = || -> Result<Library> {
         let lib = Library::open(&root)?;
-        lib.sync()?;
+        for (key, message) in lib.sync()? {
+            eprintln!(
+                "{}",
+                json!({ "warning": { "key": key, "message": message } })
+            );
+        }
         Ok(lib)
     };
     let keys = |lib: &Library, keys: &[String]| {
@@ -314,20 +355,9 @@ fn run(cli: Cli) -> Result<()> {
                 no_convert: a.no_convert,
             };
             let mut res = ingest::add(&lib, &a.input, &opts)?;
-            if res.conversion.status == stacks::meta::Status::Pending {
-                spawn_worker(&lib)?;
-                if a.wait {
-                    res.conversion =
-                        worker::wait(&lib, &res.key, a.timeout.map(Duration::from_secs))?
-                            .stacks
-                            .conversion;
-                }
-            }
-            let failed = res.conversion.status == stacks::meta::Status::Failed && a.wait;
+            let failed = convert(&lib, &mut [(&res.key, &mut res.conversion)], &a.wait)?;
             print_json(&res);
-            if failed {
-                std::process::exit(stacks::Code::Converter.exit_code());
-            }
+            exit_if(failed);
         }
 
         Cmd::Attach {
@@ -340,13 +370,9 @@ fn run(cli: Cli) -> Result<()> {
             let lib = open()?;
             let key = lib.resolve_key(&key)?;
             let mut res = ingest::attach(&lib, &key, &file_or_url, label, primary)?;
-            if res.conversion.status == stacks::meta::Status::Pending {
-                spawn_worker(&lib)?;
-                if wait {
-                    res.conversion = worker::wait(&lib, &key, None)?.stacks.conversion;
-                }
-            }
+            let failed = convert(&lib, &mut [(&key, &mut res.conversion)], &wait)?;
             print_json(&res);
+            exit_if(failed);
         }
 
         Cmd::Search(s) | Cmd::List(s) => {
@@ -369,7 +395,7 @@ fn run(cli: Cli) -> Result<()> {
                 no_cover: s.no_cover,
                 waiting: s.waiting,
                 marks: None,
-                status: s.status.into_iter().collect(),
+                status: s.status,
                 limit: s.limit,
             };
             let hits = lib.index.search(&q)?;
@@ -388,55 +414,21 @@ fn run(cli: Cli) -> Result<()> {
             let lines = r.lines.as_deref().map(parse_range).transpose()?;
             let opts = ReadOpts {
                 sections: r.section,
-                heading: r.heading,
                 range: range.map(|(a, b)| (a.unwrap_or(1), b.unwrap_or(usize::MAX))),
-                lines: lines.map(|(a, b)| (a.unwrap_or(1), b.unwrap_or(usize::MAX / 2))),
+                lines: lines.map(|(a, b)| (a.unwrap_or(1), b)),
                 frontmatter: r.frontmatter,
             };
             print_text(&ops::read(&lib, &key, &opts)?);
         }
 
-        Cmd::Path { key, what } => {
-            let lib = open()?;
-            let key = lib.resolve_key(&key)?;
-            let path = match what.as_str() {
-                "dir" => lib.dir(&key),
-                "content" => lib.path(&key, CONTENT),
-                "notes" => lib.path(&key, NOTES),
-                "meta" => lib.path(&key, META),
-                "original" => {
-                    let m = lib.load(&key)?;
-                    let f = m.primary().ok_or_else(|| {
-                        stacks::Error::new(
-                            stacks::Code::NotFound,
-                            format!("{key} has no original file"),
-                        )
-                    })?;
-                    lib.path(&key, &f.path)
-                }
-                other => {
-                    let msg =
-                        format!("unknown path kind '{other}' (dir|content|original|notes|meta)");
-                    return Err(stacks::Error::new(stacks::Code::InvalidInput, msg));
-                }
-            };
-            println!("{}", path.display());
-        }
-
         Cmd::Tag { op } => {
             let lib = open()?;
-            let (key, tags) = match op {
-                TagOp::Add { key, tags } => {
-                    let key = lib.resolve_key(&key)?;
-                    let tags = ops::tag(&lib, &key, &tags, &[])?;
-                    (key, tags)
-                }
-                TagOp::Rm { key, tags } => {
-                    let key = lib.resolve_key(&key)?;
-                    let tags = ops::tag(&lib, &key, &[], &tags)?;
-                    (key, tags)
-                }
+            let (key, add, remove) = match op {
+                TagOp::Add { key, tags } => (key, tags, vec![]),
+                TagOp::Rm { key, tags } => (key, vec![], tags),
             };
+            let key = lib.resolve_key(&key)?;
+            let tags = ops::tag(&lib, &key, &add, &remove)?;
             print_json(json!({ "key": key, "tags": tags }));
         }
 
@@ -499,7 +491,6 @@ fn run(cli: Cli) -> Result<()> {
             output,
         } => {
             let lib = open()?;
-            let format = export::Format::parse(&format)?;
             let mut ks = keys(&lib, &ks)?;
             if ks.is_empty() {
                 let q = Query {
@@ -523,30 +514,9 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Guide => print_text(AGENTS_MD),
 
-        Cmd::Extension {
-            dir,
-            browser,
-            no_open,
-        } => {
+        Cmd::Extension { dir, no_open } => {
             let dir = dir.unwrap_or_else(extension::default_dir);
-            print_json(extension::install(&dir, browser.as_deref(), !no_open)?);
-        }
-
-        Cmd::Jobs => {
-            let lib = open()?;
-            let status = ["pending", "running", "failed"].map(String::from).to_vec();
-            let items = lib.index.search(&Query {
-                status,
-                ..Query::default()
-            })?;
-            let errors: Vec<Json> = items
-                .iter()
-                .filter(|h| h.status == "failed")
-                .map(|h| json!({ "key": h.key, "error": lib.load(&h.key).ok().and_then(|m| m.stacks.conversion.error) }))
-                .collect();
-            print_json(
-                json!({ "worker_running": worker::is_running(&lib), "items": items, "errors": errors }),
-            );
+            print_json(extension::install(&dir, !no_open)?);
         }
 
         Cmd::Worker => {
@@ -563,36 +533,29 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let lib = open()?;
             let ks = if all || failed {
-                let status = if failed {
-                    vec!["failed".into()]
-                } else {
-                    vec![]
+                let q = Query {
+                    status: if failed { vec![Status::Failed] } else { vec![] },
+                    ..Query::default()
                 };
-                lib.index
-                    .search(&Query {
-                        status,
-                        ..Query::default()
-                    })?
-                    .into_iter()
-                    .map(|h| h.key)
-                    .collect()
+                lib.index.search(&q)?.into_iter().map(|h| h.key).collect()
             } else {
                 keys(&lib, &ks)?
             };
             let ks = ops::reconvert(&lib, &ks, all || failed)?;
-            if !ks.is_empty() {
-                spawn_worker(&lib)?;
-            }
-            let mut results = Vec::new();
-            for key in &ks {
-                let conversion = if wait {
-                    worker::wait(&lib, key, None)?.stacks.conversion
-                } else {
-                    lib.load(key)?.stacks.conversion
-                };
-                results.push(json!({ "key": key, "conversion": conversion }));
-            }
+            let mut conversions = (ks.iter())
+                .map(|k| Ok(lib.load(k)?.stacks.conversion))
+                .collect::<Result<Vec<_>>>()?;
+            let mut items: Vec<_> = ks
+                .iter()
+                .map(String::as_str)
+                .zip(&mut conversions)
+                .collect();
+            let failed = convert(&lib, &mut items, &wait)?;
+            let results: Vec<_> = (ks.iter().zip(&conversions))
+                .map(|(key, c)| json!({ "key": key, "conversion": c }))
+                .collect();
             print_json(results);
+            exit_if(failed);
         }
 
         Cmd::Serve { bind } => {
@@ -605,7 +568,7 @@ fn run(cli: Cli) -> Result<()> {
             let lib = Library::open(&root)?;
             let report = ops::reindex(&lib)?;
             if report.queued > 0 {
-                spawn_worker(&lib)?;
+                worker::spawn(&lib)?;
             }
             print_json(report);
         }

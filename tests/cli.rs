@@ -1,7 +1,7 @@
 //! End-to-end CLI test, fully offline: a fake converter stands in for MinerU.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Run stacks; returns (exit code, stdout, stderr).
@@ -23,7 +23,7 @@ fn run(lib: &Path, args: &[&str]) -> (i32, String, String) {
 /// Run a JSON command; failures parse the error object from stderr.
 fn stacks(lib: &Path, args: &[&str]) -> (i32, Value) {
     let (code, stdout, stderr) = run(lib, args);
-    let json = if code == 0 || stdout.trim_start().starts_with('{') {
+    let json = if code == 0 || stdout.trim_start().starts_with(['{', '[']) {
         &stdout
     } else {
         &stderr
@@ -77,29 +77,36 @@ Widgets win.
 EOF
 "#;
 
-// A minimal (not fully valid) PDF: enough for the magic-byte check.
+// A minimal (not fully valid) PDF: enough for the magic-byte check. pdftotext finds no text
+// in it, so with or without poppler installed it is identified like a PDF with no DOI.
 const PDF: &[u8] = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
 
-#[test]
-fn add_convert_read_search() {
+/// A new library in a temporary folder, offline, with `config` added to its stacks.toml and
+/// the fake converters `converters/fake.sh` (PDF) and `converters/fake-html.sh` (HTML).
+fn library(config: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("lib");
     ok(&lib, &["init", lib.to_str().unwrap()]);
-
-    // Offline config with a fake PDF converter.
-    std::fs::write(
-        lib.join("stacks.toml"),
-        "[converters]\npdf = [\"converters/fake.sh\"]\n\n[network]\nenabled = false\n\n[tools]\npdftotext = \"/nonexistent\"\npdfinfo = \"/nonexistent\"\n",
-    )
-    .unwrap();
-    let fake = lib.join("converters/fake.sh");
-    std::fs::write(&fake, FAKE_CONVERTER).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let toml = format!("[network]\nenabled = false\n\n{config}");
+    std::fs::write(lib.join("stacks.toml"), toml).unwrap();
+    for (name, script) in [
+        ("fake.sh", FAKE_CONVERTER),
+        ("fake-html.sh", FAKE_HTML_CONVERTER),
+    ] {
+        let path = lib.join("converters").join(name);
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
+    (dir, lib)
+}
 
+#[test]
+fn add_convert_read_search() {
+    let (dir, lib) = library("[converters]\npdf = [\"converters/fake.sh\"]\n");
     let pdf = dir.path().join("smith_2020_widgets.pdf");
     std::fs::write(&pdf, PDF).unwrap();
 
@@ -141,8 +148,17 @@ fn add_convert_read_search() {
         r.contains("2.1 Data") && r.contains("gizmo") && !r.contains("Results"),
         "{r}"
     );
-    let r = text(&lib, &["read", "smith2020widgets", "--heading", "results"]);
+    let r = text(&lib, &["read", "smith2020widgets", "--section", "results"]);
     assert!(r.contains("Widgets win"), "{r}");
+    // A heading that only contains the text, as the last resort.
+    let r = text(&lib, &["read", "smith2020widgets", "-s", "intro"]);
+    assert!(r.starts_with("## 1 Introduction"), "{r}");
+    let r = text(&lib, &["read", "smith2020widgets", "--lines", "3..4"]);
+    assert_eq!(r.lines().count(), 2, "{r}");
+    assert_eq!(
+        stacks(&lib, &["read", "smith2020widgets", "--lines", "5..2"]).0,
+        2
+    );
     let r = text(&lib, &["read", "smith2020widgets", "--range", "3..4"]);
     assert!(
         r.starts_with("## 1 Introduction") && r.trim_end().ends_with("## 2 Method"),
@@ -157,6 +173,11 @@ fn add_convert_read_search() {
     assert_eq!(s["count"], 1);
     let s = ok(&lib, &["search", "-t", "status/read"]);
     assert_eq!(s["count"], 0, "tag prefix must match whole segments");
+    assert_eq!(ok(&lib, &["search", "-t", "status/"])["count"], 1);
+    assert_eq!(
+        ok(&lib, &["tags", "--prefix", "status/"])[0]["tag"],
+        "status/to-read"
+    );
 
     ok(&lib, &["tag", "add", "smith2020widgets", "status/read"]);
     ok(&lib, &["tag", "rm", "smith2020widgets", "status/to-read"]);
@@ -213,10 +234,18 @@ fn add_convert_read_search() {
     let s = ok(&lib, &["search", "zorblax"]);
     assert_eq!(s["count"], 1);
 
-    // Errors are structured.
+    // Errors are structured, usage errors included.
     let (code, v) = stacks(&lib, &["show", "nope"]);
     assert_eq!(code, 3);
     assert_eq!(v["error"]["code"], "not_found");
+    let (code, v) = stacks(&lib, &["list", "--kind", "blog"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (2, Some("invalid_input")),
+        "{v}"
+    );
+    let (code, out, _) = run(&lib, &["--help"]);
+    assert!(code == 0 && out.contains("Usage"), "{out}");
 
     ok(&lib, &["rm", "smith2020widgets"]);
     let s = ok(&lib, &["list"]);
@@ -225,14 +254,7 @@ fn add_convert_read_search() {
 
 #[test]
 fn failed_conversion_is_reported() {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    ok(&lib, &["init", lib.to_str().unwrap()]);
-    std::fs::write(
-        lib.join("stacks.toml"),
-        "[converters]\npdf = [\"false\"]\n\n[network]\nenabled = false\n\n[tools]\npdftotext = \"/nonexistent\"\n",
-    )
-    .unwrap();
+    let (dir, lib) = library("[converters]\npdf = [\"false\"]\n");
     let pdf = dir.path().join("x.pdf");
     std::fs::write(&pdf, PDF).unwrap();
     let (code, v) = stacks(
@@ -253,13 +275,40 @@ fn failed_conversion_is_reported() {
         v["conversion"]["error"].as_str().unwrap().contains("pdf:"),
         "{v}"
     );
-    let jobs = ok(&lib, &["jobs"]);
-    assert_eq!(jobs["items"][0]["key"], "x2020", "{jobs}");
+    let queue = ok(&lib, &["list", "--status", "pending", "--status", "failed"]);
+    assert_eq!(queue["items"][0]["key"], "x2020", "{queue}");
     let show = ok(&lib, &["show", "x2020"]);
     assert_eq!(show["conversion"]["status"], "failed");
     let (code, v) = stacks(&lib, &["read", "x2020"]);
     assert_eq!(code, 5);
     assert_eq!(v["error"]["code"], "not_ready");
+    // --wait behaves the same on reconvert: a failure exits with 1.
+    let (code, v) = stacks(&lib, &["reconvert", "x2020", "--wait", "--timeout", "60"]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v[0]["conversion"]["status"], "failed", "{v}");
+
+    // A folder with a broken meta.toml is reported on every command, not silently skipped.
+    std::fs::create_dir(lib.join("items/broken")).unwrap();
+    std::fs::write(lib.join("items/broken/meta.toml"), "title = ").unwrap();
+    let (code, _, stderr) = run(&lib, &["list"]);
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("\"warning\"") && stderr.contains("broken"),
+        "{stderr}"
+    );
+
+    // So is a setting stacks does not know.
+    std::fs::write(
+        lib.join("stacks.toml"),
+        "[tools]\npdftotext = \"/nonexistent\"\n",
+    )
+    .unwrap();
+    let (code, v) = stacks(&lib, &["list"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (1, Some("config")),
+        "{v}"
+    );
 }
 
 // Fake HTML converter: emits markdown with an inlined (data: URI) image, as Defuddle does
@@ -293,22 +342,12 @@ const SAVED_PAGE: &str = r#"<!DOCTYPE html>
 
 #[test]
 fn web_item_rename_export() {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    ok(&lib, &["init", lib.to_str().unwrap()]);
-    assert!(lib.join("AGENTS.md").is_file());
-    std::fs::write(
-        lib.join("stacks.toml"),
-        "[converters]\nhtml = [\"converters/fake-html.sh\"]\n\n[network]\nenabled = false\n\n[tools]\nmonolith = \"\"\n",
-    )
-    .unwrap();
-    let fake = lib.join("converters/fake-html.sh");
-    std::fs::write(&fake, FAKE_HTML_CONVERTER).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let (dir, lib) =
+        library("[converters]\nhtml = [\"converters/fake-html.sh\"]\n\n[tools]\nmonolith = \"\"\n");
+    assert!(
+        !lib.join("AGENTS.md").exists(),
+        "the guide is not copied into libraries"
+    );
     let page = dir.path().join("saved.html");
     std::fs::write(&page, SAVED_PAGE).unwrap();
 
@@ -441,9 +480,7 @@ fn body_json(text: &str) -> Value {
 /// The server has no login, so it must refuse what a page on another site could send.
 #[test]
 fn web_refuses_other_sites() {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    ok(&lib, &["init", lib.to_str().unwrap()]);
+    let (_dir, lib) = library("");
     let (mut server, addr) = serve(&lib);
     let port = addr.rsplit(':').next().unwrap();
     let tags = Some(r#"{"add": ["x"]}"#);
@@ -485,11 +522,9 @@ fn web_refuses_other_sites() {
     assert_eq!(post(&from("null")), 403);
     server.kill().unwrap();
 
-    let toml = std::fs::read_to_string(lib.join("stacks.toml")).unwrap();
-    assert!(toml.contains("hosts = []"));
     std::fs::write(
         lib.join("stacks.toml"),
-        toml.replace("hosts = []", "hosts = [\"Mac.Example.net\"]"),
+        "[web]\nhosts = [\"Mac.Example.net\"]\n",
     )
     .unwrap();
     let (mut server, addr) = serve(&lib);
@@ -500,21 +535,7 @@ fn web_refuses_other_sites() {
 
 #[test]
 fn web_ui_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    ok(&lib, &["init", lib.to_str().unwrap()]);
-    std::fs::write(
-        lib.join("stacks.toml"),
-        "[converters]\npdf = [\"converters/fake.sh\"]\n\n[network]\nenabled = false\n\n[tools]\npdftotext = \"/nonexistent\"\npdfinfo = \"/nonexistent\"\n",
-    )
-    .unwrap();
-    let fake = lib.join("converters/fake.sh");
-    std::fs::write(&fake, FAKE_CONVERTER).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let (dir, lib) = library("[converters]\npdf = [\"converters/fake.sh\"]\n");
     let pdf = dir.path().join("smith_2020_widgets.pdf");
     std::fs::write(&pdf, PDF).unwrap();
     let key = "smith2020widgets";
@@ -637,21 +658,9 @@ fn web_ui_api() {
 #[test]
 fn browser_capture() {
     use base64::Engine as _;
-    let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("lib");
-    ok(&lib, &["init", lib.to_str().unwrap()]);
-    std::fs::write(
-        lib.join("stacks.toml"),
-        "[converters]\npdf = [\"converters/fake.sh\"]\nhtml = [\"converters/fake.sh\"]\n\n[network]\nenabled = false\n\n[tools]\nmonolith = \"\"\n",
-    )
-    .unwrap();
-    let fake = lib.join("converters/fake.sh");
-    std::fs::write(&fake, FAKE_CONVERTER).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let (_dir, lib) = library(
+        "[converters]\npdf = [\"converters/fake.sh\"]\nhtml = [\"converters/fake.sh\"]\n\n[tools]\nmonolith = \"\"\n",
+    );
     let (mut server, addr) = serve(&lib);
     let post = |path: &str, body: Value| {
         let (code, text) = http(&addr, "POST", path, Some(&body.to_string()));
@@ -738,7 +747,11 @@ fn browser_capture() {
 
     // Let the queued conversions finish before the library is deleted.
     for _ in 0..300 {
-        if ok(&lib, &["jobs"])["items"].as_array().unwrap().is_empty() {
+        let queue = ok(
+            &lib,
+            &["list", "--status", "pending", "--status", "running"],
+        );
+        if queue["count"] == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

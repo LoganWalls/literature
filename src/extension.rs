@@ -8,6 +8,7 @@
 use crate::error::Result;
 use crate::util::atomic_write;
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -33,27 +34,12 @@ const FILES: [(&str, &[u8]); 10] = [
     file!("icons/icon128.png"),
 ];
 
-/// Chromium-based browsers `stacks extension` knows how to open, in order of preference.
-const BROWSERS: [&str; 6] = [
-    "Google Chrome",
-    "Chromium",
-    "Brave Browser",
-    "Microsoft Edge",
-    "Vivaldi",
-    "Arc",
-];
-
 #[derive(Serialize)]
 pub struct Installed {
     pub dir: PathBuf,
-    pub version: String,
-    /// The folder already held an older or different copy, which was replaced.
-    pub updated: bool,
-    /// The folder already held exactly these files.
-    pub unchanged: bool,
-    /// The browser whose extensions page was opened, if any.
-    pub opened: Option<String>,
-    pub next: Vec<String>,
+    /// Whether Chrome's extensions page was opened.
+    pub opened: bool,
+    pub next: String,
 }
 
 /// Where the extension goes unless the user says otherwise: a per-user folder that stays put,
@@ -71,131 +57,54 @@ pub fn default_dir() -> PathBuf {
     data.join("stacks/extension")
 }
 
-fn version() -> String {
-    serde_json::from_slice::<serde_json::Value>(FILES[0].1)
-        .ok()
-        .and_then(|m| m["version"].as_str().map(str::to_string))
-        .unwrap_or_default()
+/// Write the extension's files into `dir`. Files of ours are replaced; anything else in the
+/// folder is left alone. Returns the folder's full path.
+pub fn write(dir: &Path) -> Result<PathBuf> {
+    for (name, body) in FILES {
+        atomic_write(&dir.join(name), body)?;
+    }
+    Ok(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
 }
 
-/// Write the extension's files into `dir`. Files of ours are replaced; anything else in the
-/// folder is left alone.
-pub fn write(dir: &Path) -> Result<Installed> {
-    let existed = dir.join("manifest.json").is_file();
-    let mut changed = false;
-    for (name, body) in FILES {
-        let path = dir.join(name);
-        if std::fs::read(&path).is_ok_and(|old| old == body) {
-            continue;
-        }
-        atomic_write(&path, body)?;
-        changed = true;
-    }
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+/// Write the extension into `dir` and, if `open`, bring up Chrome's extensions page (and on
+/// macOS select the folder in Finder), so the one manual step is a drag.
+pub fn install(dir: &Path, open: bool) -> Result<Installed> {
+    let dir = write(dir)?;
+    let next = format!(
+        "In Chrome, open chrome://extensions, turn on \"Developer mode\" and drag the folder {} \
+         onto the page (or click \"Load unpacked\" and choose it). If Stacks is already listed, \
+         click its reload arrow instead. Keep `stacks serve` running.",
+        dir.display()
+    );
     Ok(Installed {
+        opened: open && open_chrome(&dir),
         dir,
-        version: version(),
-        updated: existed && changed,
-        unchanged: existed && !changed,
-        opened: None,
-        next: Vec::new(),
+        next,
     })
 }
 
-/// Write the extension into `dir` and, unless `open` is false, bring up the browser's
-/// extensions page and show the folder, so the one manual step is a drag.
-pub fn install(dir: &Path, browser: Option<&str>, open: bool) -> Result<Installed> {
-    let mut out = write(dir)?;
-    if open {
-        out.opened = open_browser(&out.dir, browser);
-    }
-    let page = match &out.opened {
-        Some(b) => format!("On the extensions page that opened in {b}"),
-        None => "Open chrome://extensions in Chrome and, on that page".to_string(),
-    };
-    out.next = if out.updated {
-        vec![format!(
-            "{page}, click the reload arrow on the Stacks card. If there is no Stacks card, turn on \"Developer mode\" and drag the folder {} onto the page.",
-            out.dir.display()
-        )]
-    } else if out.unchanged {
-        vec![format!(
-            "Nothing changed. If Chrome does not show the Stacks button: {}, turn on \"Developer mode\" and drag the folder {} onto the page.",
-            lower_first(&page),
-            out.dir.display()
-        )]
-    } else {
-        vec![
-            format!("{page}, turn on \"Developer mode\" (top right)."),
-            format!(
-                "Drag the folder {} onto that page (or click \"Load unpacked\" and choose it).",
-                out.dir.display()
-            ),
-            "Pin the Stacks button from the puzzle-piece menu, and keep `stacks serve` running."
-                .to_string(),
-        ]
-    };
-    Ok(out)
-}
-
-fn lower_first(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_lowercase().chain(c).collect())
-        .unwrap_or_default()
-}
-
-fn quiet(cmd: &mut Command) -> bool {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-/// Open `chrome://extensions` and show `dir` in the file manager; the browser that opened.
-#[cfg(target_os = "macos")]
-fn open_browser(dir: &Path, wanted: Option<&str>) -> Option<String> {
-    let installed = |app: &str| {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        [PathBuf::from("/Applications"), home.join("Applications")]
-            .iter()
-            .any(|d| d.join(format!("{app}.app")).is_dir())
-    };
-    let app = match wanted {
-        Some(w) => w.to_string(),
-        None => BROWSERS.iter().find(|b| installed(b))?.to_string(),
-    };
-    if !quiet(Command::new("open").args(["-a", &app, "chrome://extensions"])) {
-        return None;
-    }
-    // Select the folder in Finder, ready to drag.
-    quiet(Command::new("open").arg("-R").arg(dir));
-    Some(app)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn open_browser(_dir: &Path, wanted: Option<&str>) -> Option<String> {
-    const COMMANDS: [&str; 5] = [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "brave-browser",
-    ];
-    let _ = BROWSERS;
-    let spawn = |bin: &str| {
-        Command::new(bin)
-            .arg("chrome://extensions")
+fn open_chrome(dir: &Path) -> bool {
+    let run = |program: &str, args: &[&OsStr]| {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+            .stderr(Stdio::null());
+        // `open` returns at once; a browser started directly keeps running, so don't wait.
+        match program {
+            "open" => cmd.status().is_ok_and(|s| s.success()),
+            _ => cmd.spawn().is_ok(),
+        }
     };
-    match wanted {
-        Some(w) => spawn(w).then(|| w.to_string()),
-        None => COMMANDS.iter().find(|b| spawn(b)).map(|b| (*b).to_string()),
+    let page = OsStr::new("chrome://extensions");
+    if cfg!(target_os = "macos") {
+        let opened = run("open", &["-a".as_ref(), "Google Chrome".as_ref(), page]);
+        if opened {
+            run("open", &["-R".as_ref(), dir.as_os_str()]); // select the folder, ready to drag
+        }
+        opened
+    } else {
+        run("google-chrome", &[page]) || run("chromium", &[page])
     }
 }
 
@@ -232,22 +141,21 @@ mod tests {
     }
 
     #[test]
-    fn write_reports_new_unchanged_and_updated() {
+    fn write_replaces_ours_and_keeps_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("ext");
-        let first = write(&dir).unwrap();
-        assert!(!first.updated && !first.unchanged);
-        assert_eq!(first.version, env!("CARGO_PKG_VERSION"));
+        write(&dir).unwrap();
         assert!(dir.join("icons/icon128.png").is_file());
-
-        let again = write(&dir).unwrap();
-        assert!(again.unchanged && !again.updated);
-
         std::fs::write(dir.join("popup.js"), "old").unwrap();
         std::fs::write(dir.join("mine.txt"), "keep").unwrap();
-        let third = write(&dir).unwrap();
-        assert!(third.updated && !third.unchanged);
+        write(&dir).unwrap();
         assert_eq!(std::fs::read(dir.join("popup.js")).unwrap(), FILES[5].1);
         assert!(dir.join("mine.txt").is_file());
+        let manifest = std::str::from_utf8(FILES[0].1).unwrap();
+        let version = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            manifest.contains(&version),
+            "the manifest's version follows Cargo.toml"
+        );
     }
 }

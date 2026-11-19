@@ -6,7 +6,6 @@ use crate::error::Result;
 use crate::library::Library;
 use crate::meta::{Conversion, Meta, Status};
 use std::fs::{File, OpenOptions};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -122,9 +121,17 @@ fn record(lib: &Library, key: &str, change: impl FnOnce(&mut Conversion)) {
     }
 }
 
-/// Start a detached worker (`<exe> --library <root> worker`) unless one is
+/// Start a worker if `conversion` was just queued: see [`spawn`].
+pub fn start(lib: &Library, conversion: &Conversion) -> Result<()> {
+    match conversion.status {
+        Status::Pending => spawn(lib),
+        _ => Ok(()),
+    }
+}
+
+/// Start a detached worker (this program, `--library <root> worker`) unless one is
 /// running. Its output goes to `.stacks/logs/worker.log`.
-pub fn spawn(lib: &Library, exe: &Path) -> Result<()> {
+pub fn spawn(lib: &Library) -> Result<()> {
     if is_running(lib) {
         return Ok(());
     }
@@ -132,7 +139,7 @@ pub fn spawn(lib: &Library, exe: &Path) -> Result<()> {
         .create(true)
         .append(true)
         .open(lib.state("logs/worker.log"))?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("--library")
         .arg(&lib.root)
         .arg("worker")

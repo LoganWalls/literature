@@ -8,9 +8,6 @@ const MAX_PDF_TRIES = 5;
 const MAX_PDF_BYTES = 150 * 1024 * 1024;
 const PDF_TIMEOUT_MS = 120_000;
 
-/** tabId -> { url, promise }: the save running for a tab, or its result once finished. */
-const jobs = new Map();
-
 /**
  * Runs inside the page: its address, whether it is a PDF, links that may be its PDF (best
  * first), and the page as rendered. Must not use anything from outside this function.
@@ -192,22 +189,13 @@ async function capture(tab, report) {
 }
 
 function run(tab) {
-  const known = jobs.get(tab.id);
-  if (known && known.url === tab.url) return known.promise;
   const report = (stage) => chrome.runtime.sendMessage({ type: 'progress', tabId: tab.id, stage }).catch(() => {});
-  const promise = capture(tab, report)
+  return capture(tab, report)
     .then((saved) => {
-      // A paper still waiting is not remembered, so the next click tries its PDF again.
-      if (saved.result.waiting) jobs.delete(tab.id);
       mark(tab.id, saved.result.waiting ? '!' : '✓');
       return saved;
-    }, (e) => {
-      jobs.delete(tab.id);
-      throw e;
     })
     .finally(countWaiting);
-  jobs.set(tab.id, { url: tab.url, promise });
-  return promise;
 }
 
 /** A mark on the button for one tab: saved, or saved but waiting for its PDF. */
@@ -232,14 +220,12 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     run(msg.tab).then((saved) => respond({ saved }), (e) => respond({ error: { message: e.message, kind: e.kind || null } }));
     return true; // respond later
   }
-  if (msg.type === 'forget') {
-    jobs.delete(msg.tabId);
+  if (msg.type === 'removed') {
     chrome.action.setBadgeText({ tabId: msg.tabId, text: null }).catch(() => {});
     countWaiting();
   }
   return false;
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => jobs.delete(tabId));
 chrome.runtime.onInstalled.addListener(countWaiting);
 chrome.runtime.onStartup.addListener(countWaiting);

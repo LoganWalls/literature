@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::ident::{self, Input};
 use crate::index::Index;
 use crate::meta::Meta;
-use crate::util::{atomic_write, mtime};
+use crate::util::{atomic_write, is_inside, mtime};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ pub const META: &str = "meta.toml";
 pub const CONTENT: &str = "content.md";
 pub const NOTES: &str = "notes.md";
 
-/// Agent guide; also a Claude Code skill (skills/stacks/SKILL.md).
+/// The agent guide, printed by `stacks guide`; also part of the Claude Code skill.
 pub const AGENTS_MD: &str = include_str!("../skills/stacks/AGENTS.md");
 const CONVERTERS: [(&str, &str); 2] = [
     ("mineru.sh", include_str!("../converters/mineru.sh")),
@@ -33,7 +33,6 @@ impl Library {
         let mut files = vec![
             (CONFIG_FILE.to_string(), DEFAULT_CONFIG),
             (".gitignore".into(), ".stacks/\n"),
-            ("AGENTS.md".into(), AGENTS_MD),
         ];
         files.extend(CONVERTERS.map(|(name, body)| (format!("converters/{name}"), body)));
         for (rel, body) in files {
@@ -145,12 +144,7 @@ impl Library {
         })?;
         let mut m = Meta::parse(&text).map_err(|e| err!(InvalidInput, "{key}: {}", e.message))?;
         m.key = key.into();
-        let escapes = |p: &str| {
-            Path::new(p)
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        };
-        if let Some(f) = m.stacks.files.iter().find(|f| escapes(&f.path)) {
+        if let Some(f) = m.stacks.files.iter().find(|f| !is_inside(&f.path)) {
             return Err(err!(
                 InvalidInput,
                 "{key}: file path '{}' must stay inside the item folder",

@@ -8,7 +8,6 @@ use crate::ident;
 use crate::index::{Hit, Query};
 use crate::ingest::{self, Capture};
 use crate::library::{Library, CONTENT, NOTES};
-use crate::meta::{Conversion, Status};
 use crate::ops::{self, STATUSES};
 use crate::outline::{self, body_start};
 use crate::util::{collapse_ws, percent_decode};
@@ -17,7 +16,7 @@ use serde_json::{json, Value as Json};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Read as _;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -243,7 +242,7 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
                     let source = body["source"].as_str().map(str::to_string);
                     let check = body["force"].as_bool() != Some(true);
                     let res = ingest::attach_pdf(lib, key, pdf_bytes(&body)?, source, check)?;
-                    start_worker(lib, &res.conversion)?;
+                    crate::worker::start(lib, &res.conversion)?;
                 }
                 "remove" => {
                     ops::trash(lib, key)?;
@@ -336,14 +335,6 @@ fn pdf_bytes(body: &Json) -> Result<Vec<u8>> {
         .map_err(|e| err!(InvalidInput, "pdf is not valid base64: {e}"))
 }
 
-/// Start the conversion worker if something was just queued.
-fn start_worker(lib: &Library, conversion: &Conversion) -> Result<()> {
-    if conversion.status == Status::Pending {
-        crate::worker::spawn(lib, &std::env::current_exe()?)?;
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Adding items (the browser button)
 
@@ -363,7 +354,7 @@ fn capture(lib: &Library, body: &Json) -> Result<Json> {
         tags: strings(body, "tags"),
     };
     let res = ingest::capture(lib, c)?;
-    start_worker(lib, &res.conversion)?;
+    crate::worker::start(lib, &res.conversion)?;
     Ok(json!({ "item": detail(lib, &res.key)?, "result": res }))
 }
 
@@ -371,7 +362,6 @@ fn capture(lib: &Library, body: &Json) -> Result<Json> {
 fn waiting(lib: &Library) -> Result<Json> {
     let hits = lib.index.search(&Query {
         waiting: true,
-        kind: Some("paper".into()),
         ..Query::default()
     })?;
     let items: Vec<Json> = (hits.iter())
@@ -750,9 +740,8 @@ fn render(markdown: &str, key: &str, ids: bool) -> String {
 
 fn file(lib: &Library, key: &str, rest: &[&str]) -> Result<Reply> {
     let rel: std::path::PathBuf = rest.iter().collect();
-    let inside = rel.components().all(|c| matches!(c, Component::Normal(_)));
     let path = lib.dir(key).join(&rel);
-    if !inside || !path.is_file() {
+    if !crate::util::is_inside(&rel) || !path.is_file() {
         return Err(err!(NotFound, "no file '{}' in {key}", rel.display()));
     }
     let ext = (path.extension().and_then(|e| e.to_str()).unwrap_or("")).to_ascii_lowercase();

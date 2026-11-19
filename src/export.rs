@@ -1,26 +1,12 @@
 //! Citation exports generated from `meta.toml`: BibTeX and CSL-JSON.
 
-use crate::error::Result;
 use crate::meta::{Meta, Name};
 use serde_json::Value as Json;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
     Bibtex,
     CslJson,
-}
-
-impl Format {
-    pub fn parse(s: &str) -> Result<Format> {
-        match s.to_lowercase().as_str() {
-            "bibtex" | "bib" | "biblatex" => Ok(Format::Bibtex),
-            "csl-json" | "csl" | "json" => Ok(Format::CslJson),
-            _ => Err(err!(
-                InvalidInput,
-                "unknown export format '{s}' (bibtex|csl-json)"
-            )),
-        }
-    }
 }
 
 pub fn export(metas: &[Meta], format: Format) -> String {

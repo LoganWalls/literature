@@ -119,6 +119,13 @@ pub fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Whether `rel` names something inside a folder: a non-empty relative path with no `..`, `.`
+/// or root. Paths from meta.toml, `set cover` and web requests are checked with this.
+pub fn is_inside(rel: impl AsRef<Path>) -> bool {
+    let mut parts = rel.as_ref().components().peekable();
+    parts.peek().is_some() && parts.all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 pub fn is_http(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }

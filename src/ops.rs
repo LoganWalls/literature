@@ -7,7 +7,7 @@ use crate::ingest::clean_tags;
 use crate::library::{Library, CONTENT, META, NOTES};
 use crate::meta::{Conversion, Date, FileEntry, Kind, Meta, Name, Status};
 use crate::outline::{self, body_start, Figure, Section};
-use crate::util::{atomic_write, which};
+use crate::util::{atomic_write, is_inside, which};
 use serde::Serialize;
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
@@ -85,14 +85,12 @@ pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
 /// What part of content.md to read. Section selectors combine; `lines` stands alone.
 #[derive(Debug, Default)]
 pub struct ReadOpts {
-    /// Section numbers ("3.2"), outline ordinals ("#5") or exact headings; comma separated.
+    /// Section numbers ("3.2"), outline ordinals ("#5") or headings; comma separated.
     pub sections: Vec<String>,
-    /// First heading equal to, else containing, this text (case-insensitive).
-    pub heading: Option<String>,
     /// Outline ordinals a..=b, read as one contiguous span.
     pub range: Option<(usize, usize)>,
-    /// 1-based line numbers a..=b of content.md.
-    pub lines: Option<(usize, usize)>,
+    /// 1-based line numbers a..=b of content.md (to the end when b is None).
+    pub lines: Option<(usize, Option<usize>)>,
     /// Include the TOML frontmatter when reading the whole document.
     pub frontmatter: bool,
 }
@@ -103,17 +101,25 @@ pub fn read(lib: &Library, key: &str, opts: &ReadOpts) -> Result<String> {
         let error = c.error.as_deref().map(|e| format!("\nlast error: {}", crate::util::first_line(e)));
         err!(
             NotReady,
-            "{key} has no content.md yet (conversion: {}). Try `stacks jobs`, `stacks reconvert {key} --wait`, \
-             or read the original via `stacks path {key} original`.{}",
+            "{key} has no content.md yet (conversion: {}). Wait with `stacks reconvert {key} --wait`, \
+             or read the original file (`files` and `dir` in `stacks show {key}`).{}",
             c.status.as_str(),
             error.unwrap_or_default()
         )
     })?;
     if let Some((a, b)) = opts.lines {
+        let a = a.max(1);
+        if b.is_some_and(|b| b < a) {
+            return Err(err!(
+                InvalidInput,
+                "bad line range: {a} is after {}",
+                b.unwrap_or(0)
+            ));
+        }
         let lines: Vec<&str> = text
             .lines()
-            .skip(a.saturating_sub(1))
-            .take(b.saturating_sub(a) + 1)
+            .skip(a - 1)
+            .take(b.map_or(usize::MAX, |b| b + 1 - a))
             .collect();
         return Ok(lines.join("\n"));
     }
@@ -127,12 +133,17 @@ pub fn read(lib: &Library, key: &str, opts: &ReadOpts) -> Result<String> {
         .filter(|s| !s.is_empty())
     {
         let w = want.trim_end_matches('.');
+        let lower = w.to_lowercase();
         let found = match w.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => outline.iter().find(|s| s.ord == n),
-            None => (outline
-                .iter()
-                .find(|s| s.number.as_deref().map(|x| x.trim_end_matches('.')) == Some(w)))
-            .or_else(|| outline.iter().find(|s| s.heading.eq_ignore_ascii_case(w))),
+            None => (outline.iter())
+                .find(|s| s.number.as_deref().map(|x| x.trim_end_matches('.')) == Some(w))
+                .or_else(|| outline.iter().find(|s| s.heading.to_lowercase() == lower))
+                .or_else(|| {
+                    outline
+                        .iter()
+                        .find(|s| s.heading.to_lowercase().contains(&lower))
+                }),
         };
         let s = found.ok_or_else(|| {
             err!(
@@ -140,17 +151,6 @@ pub fn read(lib: &Library, key: &str, opts: &ReadOpts) -> Result<String> {
                 "no section '{want}' in {key}; see `stacks show {key}`"
             )
         })?;
-        spans.push(s.span.clone());
-    }
-    if let Some(h) = &opts.heading {
-        let h = h.to_lowercase();
-        let s = (outline.iter().find(|s| s.heading.to_lowercase() == h))
-            .or_else(|| {
-                outline
-                    .iter()
-                    .find(|s| s.heading.to_lowercase().contains(&h))
-            })
-            .ok_or_else(|| err!(NotFound, "no heading matching '{h}' in {key}"))?;
         spans.push(s.span.clone());
     }
     if let Some((a, b)) = opts.range {
@@ -198,8 +198,8 @@ pub fn tag(lib: &Library, key: &str, add: &[String], remove: &[String]) -> Resul
     Ok(m.stacks.tags)
 }
 
-/// Append a paragraph to notes.md. Returns the whole file.
-pub fn notes_append(lib: &Library, key: &str, text: &str) -> Result<String> {
+/// Append a paragraph to notes.md.
+pub fn notes_append(lib: &Library, key: &str, text: &str) -> Result<()> {
     let mut notes = lib.read(key, NOTES).unwrap_or_default();
     if !notes.is_empty() {
         let sep = notes.len() - notes.trim_end_matches('\n').len();
@@ -207,8 +207,7 @@ pub fn notes_append(lib: &Library, key: &str, text: &str) -> Result<String> {
     }
     notes += text.trim_end();
     notes += "\n";
-    notes_set(lib, key, &notes)?;
-    Ok(notes)
+    notes_set(lib, key, &notes)
 }
 
 pub fn notes_set(lib: &Library, key: &str, text: &str) -> Result<()> {
@@ -285,10 +284,7 @@ pub fn set_field(lib: &Library, key: &str, field: &str, value: Option<&str>) -> 
         }
         ("cover", v) => {
             if let Some(p) = v {
-                let inside = Path::new(p)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)));
-                if !inside || !lib.path(key, p).is_file() {
+                if !is_inside(p) || !lib.path(key, p).is_file() {
                     return Err(err!(
                         NotFound,
                         "no file '{p}' in {key}; `stacks show {key}` lists the figures"
@@ -327,12 +323,7 @@ pub fn rename(lib: &Library, old: &str, new: &str) -> Result<PathBuf> {
     if lib.dir(new).exists() {
         return Err(err!(Conflict, "citekey '{new}' already exists"));
     }
-    if m.stacks.conversion.status == Status::Running {
-        return Err(err!(
-            Conflict,
-            "{old} is being converted; retry when `stacks jobs` shows it finished"
-        ));
-    }
+    not_converting(&m)?;
     std::fs::rename(lib.dir(old), lib.dir(new))?;
     lib.index.remove(old)?;
     if let Some(text) = lib.read(new, CONTENT) {
@@ -344,18 +335,30 @@ pub fn rename(lib: &Library, old: &str, new: &str) -> Result<PathBuf> {
     Ok(lib.dir(new))
 }
 
-/// Move an item folder to `.stacks/trash/<key>-<timestamp>`.
-pub fn trash(lib: &Library, key: &str) -> Result<PathBuf> {
-    if lib.load(key)?.stacks.conversion.status == Status::Running {
-        return Err(err!(
+/// The worker is writing into a converting item's folder, so it must not move.
+fn not_converting(m: &Meta) -> Result<()> {
+    match m.stacks.conversion.status {
+        Status::Running => Err(err!(
             Conflict,
-            "{key} is being converted; retry when `stacks jobs` shows it finished"
-        ));
+            "{} is being converted; retry when `stacks show {}` says it finished",
+            m.key,
+            m.key
+        )),
+        _ => Ok(()),
     }
-    let dst = lib.state("trash").join(format!(
-        "{key}-{}",
-        chrono::Utc::now().format("%Y%m%dT%H%M%S")
-    ));
+}
+
+/// Move an item folder to `.stacks/trash/<key>-<timestamp>[-<n>]`.
+pub fn trash(lib: &Library, key: &str) -> Result<PathBuf> {
+    not_converting(&lib.load(key)?)?;
+    let stem = format!("{key}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"));
+    let dst = (0..)
+        .map(|n| match n {
+            0 => lib.state("trash").join(&stem),
+            n => lib.state("trash").join(format!("{stem}-{n}")),
+        })
+        .find(|p| !p.exists())
+        .expect("a free name");
     std::fs::rename(lib.dir(key), &dst)?;
     lib.index.remove(key)?;
     Ok(dst)
@@ -401,7 +404,7 @@ pub fn reindex(lib: &Library) -> Result<ReindexReport> {
         .filter(|k| !lib.path(k, CONTENT).is_file())
         .collect();
     let requeued = reconvert(lib, &missing, true)?;
-    let queued = lib.index.with_status("pending")?.len() + lib.index.with_status("running")?.len();
+    let queued = lib.index.queued()?;
     Ok(ReindexReport {
         items: lib.index.keys()?.len(),
         errors,
@@ -440,34 +443,7 @@ pub fn doctor(lib: &Library) -> Result<Vec<Check>> {
         };
         check(name, ok, detail);
     }
-    let uses = |s: &str| c.pdf.iter().chain(&c.html).any(|x| x.contains(s));
-    if uses("mineru") {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let (ok, detail) = if let Some(bin) = env("STACKS_MINERU") {
-            found(Path::new(&bin), " (STACKS_MINERU)")
-        } else if let Some(project) = env("STACKS_MINERU_PROJECT").map(PathBuf::from) {
-            let (ok, problem) = if !project.join("pyproject.toml").is_file() {
-                (false, " (no pyproject.toml)")
-            } else if which(Path::new("uv")).is_none() {
-                (false, " (uv not on PATH)")
-            } else if !project.join(".venv/bin/mineru-kit").is_file() {
-                (
-                    true,
-                    " (not synced yet; the first conversion runs `uv sync`)",
-                )
-            } else {
-                (true, "")
-            };
-            (ok, format!("{} via uv{problem}", project.display()))
-        } else {
-            found(
-                Path::new("mineru-kit"),
-                " (set STACKS_MINERU_PROJECT=<stacks repo>/tools/mineru, or use `nix develop`)",
-            )
-        };
-        check("tool:mineru", ok, detail);
-    }
-    if uses("defuddle") {
+    if c.html.iter().any(|x| x.contains("defuddle")) {
         let (ok, detail) = found(Path::new("npx"), " (install Node.js)");
         check("tool:npx", ok, detail);
     }
@@ -531,7 +507,7 @@ pub fn doctor(lib: &Library) -> Result<Vec<Check>> {
     let detail = match failed.is_empty() {
         true => "no failures".into(),
         false => format!(
-            "failed: {} (see `stacks jobs`; retry with `stacks reconvert --failed`)",
+            "failed: {} (`stacks show <key>` has the error; retry with `stacks reconvert --failed`)",
             failed.join(", ")
         ),
     };
@@ -545,7 +521,7 @@ pub fn doctor(lib: &Library) -> Result<Vec<Check>> {
         ),
     };
     check("needs_review", true, detail);
-    let queued = lib.index.with_status("pending")?.len() + lib.index.with_status("running")?.len();
+    let queued = lib.index.queued()?;
     let running = crate::worker::is_running(lib);
     let detail = format!(
         "{queued} queued/running; worker {}",

@@ -117,7 +117,7 @@ async function change(action, body) {
 async function remove() {
   try {
     await api(itemRoute('/remove'), {});
-    chrome.runtime.sendMessage({ type: 'forget', tabId: tab.id }).catch(() => {});
+    chrome.runtime.sendMessage({ type: 'removed', tabId: tab.id }).catch(() => {});
     main.replaceChildren(
       h('p', { class: 'state busy' }, 'Removed'),
       h('p', { class: 'message' }, `“${item.title}” was moved to the library's trash.`),
@@ -151,24 +151,15 @@ async function showTagSuggestions() {
 
 async function save() {
   showBusy('Saving…');
-  const reply = await chrome.runtime.sendMessage({ type: 'capture', tab: { id: tab.id, url: tab.url } });
-  if (reply.error) {
-    showError(reply.error);
+  const reply = await chrome.runtime.sendMessage({ type: 'capture', tab: { id: tab.id, url: tab.url } })
+    .catch(() => null);
+  if (!reply || reply.error) {
+    showError(reply?.error || { message: 'The extension did not answer. Close this window and click the button again.' });
     showWaiting();
     return;
   }
   saved = reply.saved;
   item = saved.item;
-  try {
-    // The worker may answer from memory: show the item as it is now.
-    item = await api(itemRoute());
-  } catch (e) {
-    if (e.status === 404) {
-      // Removed since: forget it and save afresh.
-      await chrome.runtime.sendMessage({ type: 'forget', tabId: tab.id });
-      return save();
-    }
-  }
   showItem();
   showWaiting();
   showTagSuggestions();

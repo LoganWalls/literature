@@ -8,7 +8,7 @@ const $ = (s, root = document) => root.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // The server wraps matched terms in private-use characters.
 const marked = (s) => esc(s).replace(/\uE000/g, '<mark>').replace(/\uE001/g, '</mark>');
-const KIND = { web: 'Web page', post: 'Post', other: 'Other' };
+const KIND = { web: 'Web page' };
 const STATUS = [['to-read', 'To read'], ['reading', 'Reading'], ['read', 'Read']];
 const KATEX = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min';
 

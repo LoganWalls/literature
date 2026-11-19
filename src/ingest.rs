@@ -52,7 +52,7 @@ impl AddResult {
             status,
             title: m.title.clone(),
             needs_review: m.stacks.needs_review,
-            waiting: m.stacks.files.is_empty(),
+            waiting: m.stacks.kind == Kind::Paper && m.stacks.files.is_empty(),
             conversion: m.stacks.conversion.clone(),
             notes,
         }

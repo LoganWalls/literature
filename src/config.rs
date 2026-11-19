@@ -10,7 +10,7 @@ pub const CONFIG_FILE: &str = "stacks.toml";
 pub const DEFAULT_CONFIG: &str = include_str!("../assets/stacks.toml");
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub converters: Converters,
     pub network: Network,
@@ -20,7 +20,7 @@ pub struct Config {
 
 /// `stacks serve`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Web {
     /// Address to listen on. There is no login: only bind to networks you trust.
     pub bind: String,
@@ -42,7 +42,7 @@ impl Default for Web {
 
 /// Converter commands, run as `<command...> <input-file> <out-dir>`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Converters {
     pub pdf: Vec<String>,
     /// Used for web pages and arXiv's HTML rendering.
@@ -51,7 +51,7 @@ pub struct Converters {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Network {
     pub enabled: bool,
     pub timeout_secs: u64,
@@ -60,7 +60,7 @@ pub struct Network {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Tools {
     /// Single-file web snapshots; "" stores fetched HTML as-is.
     pub monolith: String,
