@@ -79,8 +79,6 @@ pub enum Kind {
     #[default]
     Paper,
     Web,
-    Post,
-    Other,
 }
 
 impl Kind {
@@ -88,16 +86,15 @@ impl Kind {
         match self {
             Kind::Paper => "paper",
             Kind::Web => "web",
-            Kind::Post => "post",
-            Kind::Other => "other",
         }
     }
 
     pub fn parse(s: &str) -> Result<Kind> {
-        [Kind::Paper, Kind::Web, Kind::Post, Kind::Other]
-            .into_iter()
-            .find(|k| k.as_str() == s)
-            .ok_or_else(|| err!(InvalidInput, "unknown kind '{s}' (paper|web|post|other)"))
+        match s {
+            "paper" => Ok(Kind::Paper),
+            "web" => Ok(Kind::Web),
+            _ => Err(err!(InvalidInput, "unknown kind '{s}' (paper|web)")),
+        }
     }
 }
 

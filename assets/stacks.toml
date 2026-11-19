@@ -1,9 +1,5 @@
 # stacks library configuration
 
-[citekey]
-# Placeholders: {author} (first author family name), {year}, {title} (first significant word)
-format = "{author}{year}{title}"
-
 [converters]
 # Each converter is run as: <command...> <input-file> <out-dir>
 # and must write <out-dir>/content.md (+ any images it references).

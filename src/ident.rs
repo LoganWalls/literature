@@ -72,18 +72,21 @@ pub fn arxiv_doi(id: &str) -> String {
     format!("10.48550/arxiv.{}", id.to_lowercase())
 }
 
-/// The first DOI and the first arXiv id mentioned in free text (a PDF's first pages).
-pub fn sniff(text: &str) -> (Option<String>, Option<String>) {
-    let doi = re!(r#"(?i)\b(10\.\d{4,9}/[^\s"<>\]\[]+)"#)
-        .captures(text)
-        .map(|c| {
-            c[1].trim_end_matches(['.', ',', ';', ')', ']', '}', '\''])
-                .to_lowercase()
-        });
+/// The DOIs (in order, without repeats) and the first arXiv id mentioned in free text.
+pub fn sniff(text: &str) -> (Vec<String>, Option<String>) {
+    let mut dois: Vec<String> = Vec::new();
+    for c in re!(r#"(?i)\b(10\.\d{4,9}/[^\s"<>\]\[]+)"#).captures_iter(text) {
+        let d = c[1]
+            .trim_end_matches(['.', ',', ';', ')', ']', '}', '\''])
+            .to_lowercase();
+        if !dois.contains(&d) {
+            dois.push(d);
+        }
+    }
     let arxiv = re!(r"(?i)arxiv:\s*(\d{4}\.\d{4,5})(v\d+)?")
         .captures(text)
         .map(|c| c[1].to_string());
-    (doi, arxiv)
+    (dois, arxiv)
 }
 
 /// Lowercase ASCII words separated by single spaces, for comparing titles.
@@ -97,7 +100,7 @@ pub fn norm_title(t: &str) -> String {
 }
 
 /// Normalize a URL for duplicate detection: https, no www/mobile, no fragment, port or
-/// tracking parameters, no trailing slash; twitter.com → x.com, old.reddit.com → reddit.com.
+/// tracking parameters, no trailing slash.
 pub fn normalize_url(s: &str) -> Option<String> {
     let mut u = Url::parse(s.trim()).ok()?;
     if !matches!(u.scheme(), "http" | "https") {
@@ -107,13 +110,8 @@ pub fn normalize_url(s: &str) -> Option<String> {
     let host = u.host_str()?.to_lowercase();
     let host = host
         .trim_start_matches("www.")
-        .trim_start_matches("mobile.");
-    let host = match host {
-        "twitter.com" => "x.com",
-        "old.reddit.com" => "reddit.com",
-        h => h,
-    }
-    .to_string();
+        .trim_start_matches("mobile.")
+        .to_string();
     u.set_host(Some(&host)).ok()?;
     u.set_port(None).ok()?;
     u.set_fragment(None);
@@ -122,16 +120,7 @@ pub fn normalize_url(s: &str) -> Option<String> {
         k.starts_with("utm_")
             || matches!(
                 k.as_str(),
-                "fbclid"
-                    | "gclid"
-                    | "ref"
-                    | "ref_src"
-                    | "ref_url"
-                    | "s"
-                    | "t"
-                    | "si"
-                    | "mc_cid"
-                    | "mc_eid"
+                "fbclid" | "gclid" | "ref" | "ref_src" | "ref_url" | "si" | "mc_cid" | "mc_eid"
             )
     };
     let keep: Vec<(String, String)> = u
@@ -194,9 +183,11 @@ mod tests {
 
     #[test]
     fn sniffs() {
-        let (d, a) =
-            sniff("Journal of X https://doi.org/10.1037/xge0001234. arXiv:2512.24601v2 [cs.CL]");
-        assert_eq!(d.as_deref(), Some("10.1037/xge0001234"));
+        let (d, a) = sniff(
+            "Journal of X https://doi.org/10.1037/xge0001234. arXiv:2512.24601v2 [cs.CL] \
+             cites 10.1000/other and 10.1037/XGE0001234 again",
+        );
+        assert_eq!(d, ["10.1037/xge0001234", "10.1000/other"]);
         assert_eq!(a.as_deref(), Some("2512.24601"));
     }
 
@@ -208,8 +199,8 @@ mod tests {
             Some("https://example.com/a/b?id=3")
         );
         assert_eq!(
-            n("https://twitter.com/user/status/1?s=20").as_deref(),
-            Some("https://x.com/user/status/1")
+            n("https://mobile.example.com/p?fbclid=1&s=20").as_deref(),
+            Some("https://example.com/p?s=20")
         );
         assert_eq!(
             n("https://example.com/").as_deref(),

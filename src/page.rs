@@ -285,7 +285,7 @@ impl Page {
             "accessed".into(),
             toml::Value::try_from(Date::today()).expect("date"),
         );
-        m.stacks.kind = if is_post { Kind::Post } else { Kind::Web };
+        m.stacks.kind = Kind::Web;
         r.notes.push(format!(
             "web {} (metadata from {})",
             if is_post { "post" } else { "page" },
@@ -619,7 +619,7 @@ mod tests {
         let m = Page::parse(html, "")
             .web(Some("https://x.com/jane/status/123"))
             .meta;
-        assert_eq!(m.stacks.kind, Kind::Post);
+        assert_eq!(m.stacks.kind, Kind::Web);
         assert_eq!(m.csl_type, "post");
         assert_eq!(m.title, "Hot take: things are complicated");
         assert_eq!(m.author[0].family.as_deref(), Some("Doe"));

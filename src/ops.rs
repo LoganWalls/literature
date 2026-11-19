@@ -3,7 +3,7 @@
 
 use crate::error::Result;
 use crate::ident;
-use crate::ingest::validate_tag;
+use crate::ingest::clean_tags;
 use crate::library::{Library, CONTENT, META, NOTES};
 use crate::meta::{Conversion, Date, FileEntry, Kind, Meta, Name, Status};
 use crate::outline::{self, body_start, Figure, Section};
@@ -161,8 +161,7 @@ pub fn read(lib: &Library, key: &str, opts: &ReadOpts) -> Result<String> {
 /// Add and remove tags; removing `status` also removes `status/...`. Returns the new tags.
 pub fn tag(lib: &Library, key: &str, add: &[String], remove: &[String]) -> Result<Vec<String>> {
     let mut m = lib.load(key)?;
-    for t in add {
-        let t = validate_tag(t)?;
+    for t in clean_tags(add)? {
         if !m.stacks.tags.contains(&t) {
             m.stacks.tags.push(t);
         }

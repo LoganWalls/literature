@@ -29,7 +29,7 @@ pub struct Http {
     client: reqwest::blocking::Client,
     /// For addresses found in a page or an API reply: never reaches the local network.
     public: reqwest::blocking::Client,
-    pub enabled: bool,
+    enabled: bool,
     unpaywall_email: Option<String>,
 }
 
@@ -43,7 +43,7 @@ pub struct Response {
 /// Whether `host` (from a URL) is this computer or a device on the local network: by address,
 /// or by a name that only resolves locally. Public names that resolve to such an address are
 /// caught by `PublicOnly`.
-pub fn local_host(host: &str) -> bool {
+fn local_host(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     let h = h.trim_end_matches('.').to_ascii_lowercase();
     if let Ok(ip) = h.parse::<IpAddr>() {
@@ -61,7 +61,7 @@ pub fn local_host(host: &str) -> bool {
 }
 
 /// Loopback, private, link-local, carrier-NAT (also Tailscale), multicast and unspecified.
-pub fn local_ip(ip: IpAddr) -> bool {
+fn local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, ..] = v.octets();
@@ -129,6 +129,8 @@ fn redirects(strict: bool) -> reqwest::redirect::Policy {
 impl Http {
     pub fn new(cfg: &Config) -> Result<Http> {
         let builder = |strict: bool| {
+            // The blocking client applies this to each wait (for the reply, for each read of
+            // the body), not to the whole download, so large files on slow links still arrive.
             reqwest::blocking::Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(Duration::from_secs(cfg.network.timeout_secs))
@@ -264,7 +266,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    pub fn add_pdf(&mut self, url: String, label: &str) {
+    fn add_pdf(&mut self, url: String, label: &str) {
         if !self.pdf_urls.iter().any(|(u, _)| *u == url) {
             self.pdf_urls.push((url, label.into()));
         }
@@ -273,17 +275,29 @@ impl Resolved {
 
 // ---------------- DOI ----------------
 
+/// `base` with `doi` appended to its path and `query` added, escaped: DOIs may contain `#`, `?`
+/// and the like.
+fn doi_url(base: &str, doi: &str, query: &[(&str, &str)]) -> String {
+    let mut u = reqwest::Url::parse(base).expect("valid base URL");
+    u.path_segments_mut()
+        .expect("base URL has a path")
+        .pop_if_empty()
+        .extend(doi.split('/'));
+    if !query.is_empty() {
+        u.query_pairs_mut().extend_pairs(query);
+    }
+    u.into()
+}
+
 /// CSL-JSON for a DOI: doi.org content negotiation, else the Crossref API.
-pub fn csl_for_doi(http: &Http, doi: &str) -> Result<Json> {
-    match http.get(
-        &format!("https://doi.org/{doi}"),
-        "application/vnd.citationstyles.csl+json",
-    ) {
+fn csl_for_doi(http: &Http, doi: &str) -> Result<Json> {
+    let csl = "application/vnd.citationstyles.csl+json";
+    match http.get(&doi_url("https://doi.org/", doi, &[]), csl) {
         Ok(r) if r.content_type.contains("json") => return Ok(serde_json::from_slice(&r.body)?),
         Err(e) if e.code == Code::NotFound => return Err(err!(NotFound, "DOI {doi} not found")),
         _ => {}
     }
-    let v = http.json(&format!("https://api.crossref.org/works/{doi}"))?;
+    let v = http.json(&doi_url("https://api.crossref.org/works/", doi, &[]))?;
     v.get("message")
         .cloned()
         .ok_or_else(|| err!(NotFound, "DOI {doi} not found"))
@@ -310,8 +324,10 @@ pub fn resolve_doi(http: &Http, doi: &str) -> Result<Resolved> {
 
 /// Best-effort search for open-access PDFs and an arXiv twin of a DOI.
 fn find_open_access(http: &Http, r: &mut Resolved, doi: &str) {
-    let s2 = format!(
-        "https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}?fields=openAccessPdf,externalIds"
+    let s2 = doi_url(
+        "https://api.semanticscholar.org/graph/v1/paper/",
+        &format!("DOI:{doi}"),
+        &[("fields", "openAccessPdf,externalIds")],
     );
     if let Ok(v) = http.json(&s2) {
         if let Some(u) = v
@@ -330,7 +346,8 @@ fn find_open_access(http: &Http, r: &mut Resolved, doi: &str) {
         }
     }
     if let Some(email) = &http.unpaywall_email {
-        if let Ok(v) = http.json(&format!("https://api.unpaywall.org/v2/{doi}?email={email}")) {
+        let url = doi_url("https://api.unpaywall.org/v2/", doi, &[("email", email)]);
+        if let Ok(v) = http.json(&url) {
             if let Some(u) = v
                 .pointer("/best_oa_location/url_for_pdf")
                 .and_then(Json::as_str)
@@ -395,16 +412,21 @@ pub fn resolve_arxiv(http: &Http, id: &str, version: Option<&str>) -> Result<Res
     let (mut r, latest) = arxiv_lookup(http, id)?;
     let id = r.meta.stacks.arxiv.clone().unwrap_or_else(|| id.into());
     r.arxiv_version = version.map(str::to_string).or(latest);
-    let published = r.meta.doi.clone();
-    r.meta.doi = Some(ident::arxiv_doi(&id));
-    if let Some(pdoi) = published {
-        if let Ok(csl) = csl_for_doi(http, &pdoi) {
-            let abs = r.meta.abstract_.take();
-            r.meta.apply_csl_json(&csl);
-            r.meta.abstract_ = r.meta.abstract_.take().or(abs);
-            r.meta.doi = Some(pdoi.clone());
-            r.notes.push(format!("published version: doi:{pdoi}"));
+    if let Some(pdoi) = r.meta.doi.replace(ident::arxiv_doi(&id)) {
+        match csl_for_doi(http, &pdoi) {
+            Ok(csl) => {
+                let abs = r.meta.abstract_.take();
+                r.meta.apply_csl_json(&csl);
+                r.meta.abstract_ = r.meta.abstract_.take().or(abs);
+                r.meta.csl.remove("genre");
+                r.notes.push(format!("published version: doi:{pdoi}"));
+            }
+            Err(e) => r.notes.push(format!(
+                "published version: doi:{pdoi}, but its details could not be fetched ({})",
+                e.message
+            )),
         }
+        r.meta.doi = Some(pdoi);
     }
     let v = r.arxiv_version.clone().unwrap_or_default();
     r.add_pdf(format!("https://arxiv.org/pdf/{id}{v}"), "arxiv");
@@ -452,7 +474,6 @@ fn arxiv_defaults(m: &mut Meta) {
     let id = m.stacks.arxiv.clone().unwrap_or_default();
     m.csl_type = "article".into();
     m.container_title = Some("arXiv".into());
-    m.csl.insert("number".into(), format!("arXiv:{id}").into());
     m.url = Some(format!("https://arxiv.org/abs/{id}"));
     m.stacks.needs_review = false;
 }
@@ -559,7 +580,7 @@ fn pdf_text(path: &Path) -> Option<PdfText> {
 }
 
 /// Does a candidate title plausibly appear in a PDF's first pages?
-pub fn title_in_text(title: &str, text: &str) -> bool {
+fn title_in_text(title: &str, text: &str) -> bool {
     let (title, text) = (ident::norm_title(title), ident::norm_title(text));
     if title.is_empty() || text.contains(&title) {
         return !title.is_empty();
@@ -592,101 +613,116 @@ fn plausible_title(t: &str) -> bool {
         && !l.contains("untitled")
 }
 
-/// Identify a local PDF: an arXiv id or DOI printed in it (checked against the title, since
-/// cited DOIs also appear), else a Crossref search on the first page, else guessed metadata
-/// (`needs_review`).
-pub fn resolve_pdf(http: &Http, path: &Path) -> Result<Resolved> {
+/// Identify a PDF: an arXiv id or DOI printed in it, else a Crossref search on its first page,
+/// else metadata guessed from it (`needs_review`). `name` (the file's name) is the title of
+/// last resort.
+pub fn resolve_pdf(http: &Http, path: &Path, name: &str) -> Resolved {
     let mut notes = Vec::new();
     let mut unconfirmed_arxiv = None;
     let text = pdf_text(path);
-    if let Some(t) = &text {
-        let (doi1, _) = ident::sniff(&t.first_page);
-        let (doi2, arxiv) = ident::sniff(&t.first_pages);
-        if let Some(ax) = arxiv {
-            match resolve_arxiv(http, &ax, None) {
-                Ok(mut r) if title_in_text(&r.meta.title, &t.first_pages) => {
-                    r.pdf_urls.clear();
-                    r.notes.push(format!("arXiv id found in PDF: {ax}"));
-                    return Ok(r);
-                }
-                Ok(_) => notes.push(format!("arXiv id {ax} in PDF did not match its title")),
-                Err(e) => {
-                    notes.push(format!(
-                        "arXiv id {ax} found in PDF, but lookup failed: {e}"
-                    ));
-                    unconfirmed_arxiv = Some(ax);
-                }
-            }
+    let found = match &text {
+        Some(t) => identify(http, t, &mut notes, &mut unconfirmed_arxiv),
+        None => {
+            notes.push(
+                "pdftotext (poppler) not available; metadata guessed from the file name".into(),
+            );
+            None
         }
-        if http.enabled {
-            for d in [doi1, doi2].into_iter().flatten() {
-                if let Some(ax) = ident::arxiv_from_doi(&d) {
-                    if let Ok(mut r) = resolve_arxiv(http, &ax, None) {
-                        r.pdf_urls.clear();
-                        return Ok(r);
-                    }
-                }
-                match meta_for_doi(http, &d) {
-                    Ok(meta) if title_in_text(&meta.title, &t.first_pages) => {
-                        notes.push(format!("DOI found in PDF: {d}"));
-                        return Ok(Resolved {
-                            meta,
-                            notes,
-                            ..Resolved::default()
-                        });
-                    }
-                    Ok(_) => notes.push(format!(
-                        "DOI {d} in PDF did not match its title (probably a citation)"
-                    )),
-                    Err(_) => {}
-                }
-            }
-            let head = t
-                .first_page
-                .split_whitespace()
-                .take(60)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let query = match t.title.as_deref().filter(|t| plausible_title(t)) {
-                Some(title) => format!("{title} {head}"),
-                None => head,
-            };
-            if let Ok(Some(d)) = crossref_search(http, &query, &t.first_pages) {
-                if let Ok(meta) = meta_for_doi(http, &d) {
-                    notes.push(format!("matched by Crossref title search: doi:{d}"));
-                    return Ok(Resolved {
-                        meta,
-                        notes,
-                        ..Resolved::default()
-                    });
-                }
-            }
-        }
-    } else {
-        notes.push("pdftotext (poppler) not available; metadata guessed from the file name".into());
-    }
-
-    let mut r = Resolved {
-        notes,
-        ..Resolved::default()
     };
+    let mut r = found.unwrap_or_else(|| guess(text.as_ref(), name, unconfirmed_arxiv));
+    notes.append(&mut r.notes);
+    r.notes = notes;
+    r
+}
+
+/// Metadata for a PDF from identifiers printed in it, or a Crossref search. An identifier only
+/// counts when its title shows in the PDF, since cited papers' DOIs appear too. An arXiv id
+/// that could not be looked up is left in `unconfirmed_arxiv`.
+fn identify(
+    http: &Http,
+    t: &PdfText,
+    notes: &mut Vec<String>,
+    unconfirmed_arxiv: &mut Option<String>,
+) -> Option<Resolved> {
+    let shows = |title: &str| title_in_text(title, &t.first_pages);
+    let (dois, arxiv) = ident::sniff(&t.first_pages);
+    let mut arxiv_ids: Vec<String> = arxiv.into_iter().collect();
+    for ax in dois.iter().filter_map(|d| ident::arxiv_from_doi(d)) {
+        if !arxiv_ids.contains(&ax) {
+            arxiv_ids.push(ax);
+        }
+    }
+    for ax in arxiv_ids {
+        match resolve_arxiv(http, &ax, None) {
+            Ok(mut r) if shows(&r.meta.title) => {
+                r.pdf_urls.clear();
+                notes.push(format!("arXiv id found in PDF: {ax}"));
+                return Some(r);
+            }
+            Ok(_) => notes.push(format!("arXiv id {ax} in PDF did not match its title")),
+            Err(e) => {
+                notes.push(format!(
+                    "arXiv id {ax} found in PDF, but lookup failed: {}",
+                    e.message
+                ));
+                unconfirmed_arxiv.get_or_insert(ax);
+            }
+        }
+    }
+    // A reference list can hold dozens of DOIs; the paper's own comes early if at all.
+    let dois = dois.iter().filter(|d| ident::arxiv_from_doi(d).is_none());
+    for d in dois.take(5) {
+        match meta_for_doi(http, d) {
+            Ok(meta) if shows(&meta.title) => {
+                notes.push(format!("DOI found in PDF: {d}"));
+                return Some(Resolved {
+                    meta,
+                    ..Resolved::default()
+                });
+            }
+            Ok(_) => notes.push(format!(
+                "DOI {d} in PDF did not match its title (probably a citation)"
+            )),
+            Err(_) => {}
+        }
+    }
+    let head = t.first_page.split_whitespace().take(60);
+    let head = head.collect::<Vec<_>>().join(" ");
+    let query = match t.title.as_deref().filter(|t| plausible_title(t)) {
+        Some(title) => format!("{title} {head}"),
+        None => head,
+    };
+    let d = crossref_search(http, &query, &t.first_pages).ok()??;
+    let meta = meta_for_doi(http, &d).ok()?;
+    notes.push(format!("matched by Crossref title search: doi:{d}"));
+    Some(Resolved {
+        meta,
+        ..Resolved::default()
+    })
+}
+
+/// Metadata guessed from a PDF's info dictionary and first lines, else from `name`. An
+/// unconfirmed arXiv id is kept so duplicates are still found and the metadata can be fixed.
+fn guess(text: Option<&PdfText>, name: &str, arxiv: Option<String>) -> Resolved {
+    let first_line = |t: &PdfText| {
+        let line = t.first_page.lines().map(str::trim).find(|l| {
+            l.split_whitespace().count() >= 3
+                && l.len() < 200
+                && !l.to_lowercase().contains("journal")
+        });
+        line.map(collapse_ws)
+    };
+    let mut r = Resolved::default();
     let m = &mut r.meta;
-    // Keep an unconfirmed arXiv id so dedup works and the metadata can be fixed later.
-    m.stacks.arxiv = unconfirmed_arxiv;
-    m.stacks.needs_review = true;
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let guessed_title = text.as_ref().and_then(|t| {
-        t.title.clone().filter(|x| plausible_title(x)).or_else(|| {
-            let line = t.first_page.lines().map(str::trim).find(|l| {
-                l.split_whitespace().count() >= 3
-                    && l.len() < 200
-                    && !l.to_lowercase().contains("journal")
-            });
-            line.map(collapse_ws)
+    m.title = text
+        .and_then(|t| {
+            t.title
+                .clone()
+                .filter(|x| plausible_title(x))
+                .or_else(|| first_line(t))
         })
-    });
-    m.title = guessed_title.unwrap_or_else(|| stem.replace(['_', '-'], " "));
-    if let Some(a) = text.as_ref().and_then(|t| t.author.as_deref()) {
+        .unwrap_or_else(|| name.replace(['_', '-'], " "));
+    if let Some(a) = text.and_then(|t| t.author.as_deref()) {
         m.author = a
             .split([';', '&'])
             .flat_map(|s| s.split(" and "))
@@ -694,18 +730,17 @@ pub fn resolve_pdf(http: &Http, path: &Path) -> Result<Resolved> {
             .filter(|n| n.family.as_deref().is_some_and(|f| !f.is_empty()))
             .collect();
     }
-    m.issued = text
-        .as_ref()
-        .and_then(|t| t.year)
-        .map(|y| Date::new(vec![y]));
-    let why = if m.stacks.arxiv.is_some() {
+    m.issued = text.and_then(|t| t.year).map(|y| Date::new(vec![y]));
+    let why = if arxiv.is_some() {
         "arXiv metadata unavailable"
     } else {
         "no identifier found"
     };
+    m.stacks.arxiv = arxiv;
+    m.stacks.needs_review = true;
     r.notes
         .push(format!("{why}; metadata guessed (needs_review = true)"));
-    Ok(r)
+    r
 }
 
 #[cfg(test)]
@@ -801,9 +836,22 @@ mod tests {
         assert_eq!(r.meta.title, "Attention Is All You Need");
         assert_eq!(r.meta.author.len(), 2);
         assert_eq!(r.meta.year(), Some(2017));
+        assert_eq!(r.meta.csl_str("genre").as_deref(), Some("arXiv cs.CL"));
+    }
+
+    #[test]
+    fn doi_urls_are_escaped() {
         assert_eq!(
-            r.meta.csl_str("number").as_deref(),
-            Some("arXiv:1706.03762")
+            doi_url("https://doi.org/", "10.1002/(sici)1;2-#", &[]),
+            "https://doi.org/10.1002/(sici)1;2-%23"
+        );
+        assert_eq!(
+            doi_url(
+                "https://api.unpaywall.org/v2/",
+                "10.1/a?b",
+                &[("email", "a+b@c.org")]
+            ),
+            "https://api.unpaywall.org/v2/10.1/a%3Fb?email=a%2Bb%40c.org"
         );
     }
 

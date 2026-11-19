@@ -8,7 +8,7 @@ use crate::ident;
 use crate::index::{Hit, Query};
 use crate::ingest::{self, Capture};
 use crate::library::{Library, CONTENT, NOTES};
-use crate::meta::{Conversion, Meta, Name, Status};
+use crate::meta::{strip_tags, Conversion, Meta, Name, Status};
 use crate::ops;
 use crate::outline::{self, body_start};
 use crate::util::collapse_ws;
@@ -642,10 +642,6 @@ fn excerpt(text: &str, at: usize, len: usize) -> String {
     format!("{pre}{s}{post}")
 }
 
-fn strip_tags(s: &str) -> String {
-    collapse_ws(&re!(r"<[^>]+>").replace_all(s, " "))
-}
-
 // ---------------------------------------------------------------------------------------------
 // Items
 
@@ -707,7 +703,8 @@ fn detail(lib: &Library, key: &str) -> Result<Json> {
 /// A reference from a paper's reference list: its DOI and arXiv id, if the text gives them,
 /// and the library item it names, if any (matched as `add` matches duplicates).
 fn lookup(lib: &Library, text: &str, title: &str, year: Option<i64>) -> Result<Json> {
-    let (doi, arxiv) = ident::sniff(text);
+    let (dois, arxiv) = ident::sniff(text);
+    let doi = dois.into_iter().next();
     let arxiv = arxiv
         .or_else(|| doi.as_deref().and_then(ident::arxiv_from_doi))
         .or_else(|| {

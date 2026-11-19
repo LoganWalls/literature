@@ -17,8 +17,8 @@ fn slug(s: &str) -> String {
         .to_lowercase()
 }
 
-/// Citekey without collision suffix, from a format with {author} {year} {title}.
-pub fn base_key(meta: &Meta, format: &str) -> String {
+/// Citekey without collision suffix: author, year, first significant title word.
+pub fn base_key(meta: &Meta) -> String {
     // Long organisation names ("Contributors to Wikimedia projects") make poor keys; fall
     // back to a short container (site/journal) name, else the domain ("en.wikipedia.org" →
     // "wikipedia").
@@ -41,18 +41,7 @@ pub fn base_key(meta: &Meta, format: &str) -> String {
         .map(slug)
         .find(|w| !w.is_empty() && !STOPWORDS.contains(&w.as_str()))
         .unwrap_or_default();
-    let key: String = format
-        .replace("{author}", &author)
-        .replace("{year}", &year)
-        .replace("{title}", &title)
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .collect();
-    if key.is_empty() {
-        "item".into()
-    } else {
-        key
-    }
+    format!("{author}{year}{title}")
 }
 
 /// Main label of a URL's host, skipping the TLD and generic second levels (co.uk, com.au).
@@ -130,16 +119,13 @@ mod tests {
             issued: Some(Date::new(vec![2017])),
             ..Meta::default()
         };
-        assert_eq!(
-            base_key(&m, "{author}{year}{title}"),
-            "vaswani2017attention"
-        );
+        assert_eq!(base_key(&m), "vaswani2017attention");
         let m = Meta {
             title: "The Müller-Lyer illusion".into(),
             author: vec![Name::parse("Jörg Müller")],
             ..m
         };
-        assert_eq!(base_key(&m, "{author}{year}{title}"), "muller2017muller");
+        assert_eq!(base_key(&m), "muller2017muller");
         let m = Meta {
             title: "Loss aversion".into(),
             author: vec![Name::literal("Contributors to Wikimedia projects")],
@@ -147,7 +133,7 @@ mod tests {
             issued: None,
             ..m
         };
-        assert_eq!(base_key(&m, "{author}{year}{title}"), "wikipediandloss");
+        assert_eq!(base_key(&m), "wikipediandloss");
     }
 
     #[test]

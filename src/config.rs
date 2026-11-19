@@ -12,7 +12,6 @@ pub const DEFAULT_CONFIG: &str = include_str!("../assets/stacks.toml");
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub citekey: Citekey,
     pub converters: Converters,
     pub network: Network,
     pub tools: Tools,
@@ -41,13 +40,6 @@ impl Default for Web {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct Citekey {
-    /// Placeholders: {author} {year} {title}.
-    pub format: String,
-}
-
 /// Converter commands, run as `<command...> <input-file> <out-dir>`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -72,14 +64,6 @@ pub struct Network {
 pub struct Tools {
     /// Single-file web snapshots; "" stores fetched HTML as-is.
     pub monolith: String,
-}
-
-impl Default for Citekey {
-    fn default() -> Self {
-        Citekey {
-            format: "{author}{year}{title}".into(),
-        }
-    }
 }
 
 impl Default for Converters {
