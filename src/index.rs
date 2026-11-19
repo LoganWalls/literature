@@ -83,6 +83,8 @@ pub struct Query {
     pub needs_review: bool,
     /// Only items without a chosen cover figure (`[stacks] cover`).
     pub no_cover: bool,
+    /// Only items with no stored file: papers still waiting for their PDF.
+    pub waiting: bool,
     /// Any of these conversion statuses.
     pub status: Vec<String>,
     /// Strings put around matched terms in snippets (default `[` and `]`).
@@ -337,6 +339,9 @@ impl Index {
         }
         if q.no_cover {
             sql += " AND NOT i.cover_chosen";
+        }
+        if q.waiting {
+            sql += " AND NOT EXISTS (SELECT 1 FROM ids f WHERE f.item_id = i.id AND f.scheme = 'sha256')";
         }
         if !q.status.is_empty() {
             sql += &format!(" AND i.status IN ({})", vec!["?"; q.status.len()].join(","));

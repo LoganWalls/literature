@@ -28,5 +28,8 @@ monolith = "monolith"
 # `stacks serve` listens here. The web UI has no login, so only bind to a network you trust:
 # "0.0.0.0:7878" makes it reachable from other devices (e.g. your phone over Tailscale).
 bind = "127.0.0.1:7878"
+# The server only answers requests addressed to an IP address or to "localhost". If you open it
+# by another name (e.g. "mac.tail1234.ts.net"), list that name here.
+hosts = []
 # Tags under this prefix are shown as collections: collection/ethics, collection/ethics/blame, ...
 collections = "collection"

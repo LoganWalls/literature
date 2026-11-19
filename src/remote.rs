@@ -7,8 +7,11 @@ use crate::ident;
 use crate::meta::{Date, Meta, Name};
 use crate::util::collapse_ws;
 use serde_json::Value as Json;
+use std::io::Read as _;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 const USER_AGENT: &str = concat!(
@@ -17,8 +20,15 @@ const USER_AGENT: &str = concat!(
     " (local literature manager)"
 );
 
+/// Largest response kept. A link found in a page can serve anything for as long as the
+/// timeout allows.
+const MAX_BODY: u64 = 256 << 20;
+
 pub struct Http {
+    /// For addresses the user gave.
     client: reqwest::blocking::Client,
+    /// For addresses found in a page or an API reply: never reaches the local network.
+    public: reqwest::blocking::Client,
     pub enabled: bool,
     unpaywall_email: Option<String>,
 }
@@ -30,15 +40,104 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Whether `host` (from a URL) is this computer or a device on the local network: by address,
+/// or by a name that only resolves locally. Public names that resolve to such an address are
+/// caught by `PublicOnly`.
+pub fn local_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return local_ip(ip);
+    }
+    const LOCAL: [&str; 6] = [
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home",
+        ".home.arpa",
+    ];
+    !h.contains('.') || LOCAL.iter().any(|s| h.ends_with(s))
+}
+
+/// Loopback, private, link-local, carrier-NAT (also Tailscale), multicast and unspecified.
+pub fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            a == 0
+                || v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return local_ip(IpAddr::V4(v4));
+            }
+            let first = v.segments()[0];
+            v.is_unspecified()
+                || v.is_loopback()
+                || v.is_multicast()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+/// Name lookup for the `public` client: addresses on the local network are left out, so a
+/// public name pointed at 127.0.0.1 or a router gets no connection.
+struct PublicOnly;
+
+impl PublicOnly {
+    fn lookup(name: &str) -> std::result::Result<reqwest::dns::Addrs, BoxError> {
+        let all = (name, 0).to_socket_addrs()?;
+        let public: Vec<SocketAddr> = all.filter(|a| !local_ip(a.ip())).collect();
+        if public.is_empty() {
+            return Err(format!("{name} is an address on the local network").into());
+        }
+        Ok(Box::new(public.into_iter()))
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move { PublicOnly::lookup(name.as_str()) })
+    }
+}
+
+/// Follow redirects, except into the local network: never for the `public` client (`strict`),
+/// and otherwise only when the address the user gave was local itself.
+fn redirects(strict: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let local = |u: &reqwest::Url| u.host_str().is_none_or(local_host);
+        let from_local = attempt.previous().first().is_some_and(local);
+        if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else if local(attempt.url()) && (strict || !from_local) {
+            attempt.error("redirected to an address on the local network")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 impl Http {
     pub fn new(cfg: &Config) -> Result<Http> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(cfg.network.timeout_secs))
-            .connect_timeout(Duration::from_secs(20))
-            .build()?;
+        let builder = |strict: bool| {
+            reqwest::blocking::Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(cfg.network.timeout_secs))
+                .connect_timeout(Duration::from_secs(20))
+                .redirect(redirects(strict))
+        };
         Ok(Http {
-            client,
+            client: builder(false).build()?,
+            public: builder(true).dns_resolver(Arc::new(PublicOnly)).build()?,
             enabled: cfg.network.enabled,
             unpaywall_email: cfg
                 .network
@@ -48,9 +147,37 @@ impl Http {
         })
     }
 
-    /// GET with an Accept header. 404 → `not_found`, other failures → `network`. Rate limits
-    /// (429/503, e.g. arXiv's API under load) are retried twice, honouring a short Retry-After.
+    /// GET an address the user gave, with an Accept header. 404 → `not_found`, other failures
+    /// → `network`. Rate limits (429/503, e.g. arXiv's API under load) are retried twice,
+    /// honouring a short Retry-After.
     pub fn get(&self, url: &str, accept: &str) -> Result<Response> {
+        self.fetch(&self.client, url, accept)
+    }
+
+    /// GET an address found in a page or an API reply (a PDF link, an image). Whoever wrote
+    /// the page chose it, so it must not reach this computer or the local network, unless
+    /// `page`, the address it was found on, is that same local host.
+    pub fn get_found(&self, url: &str, accept: &str, page: Option<&str>) -> Result<Response> {
+        let host = |u: &str| Some(reqwest::Url::parse(u).ok()?.host_str()?.to_lowercase());
+        let target = host(url).ok_or_else(|| err!(Network, "GET {url}: not a web address"))?;
+        if !local_host(&target) {
+            return self.fetch(&self.public, url, accept);
+        }
+        if page.and_then(host).as_deref() == Some(&target) {
+            return self.fetch(&self.client, url, accept);
+        }
+        Err(err!(
+            Network,
+            "GET {url}: refused, the link points into the local network"
+        ))
+    }
+
+    fn fetch(
+        &self,
+        client: &reqwest::blocking::Client,
+        url: &str,
+        accept: &str,
+    ) -> Result<Response> {
         if !self.enabled {
             return Err(err!(
                 Network,
@@ -59,12 +186,11 @@ impl Http {
         }
         let mut attempt = 0;
         let resp = loop {
-            let resp = self
-                .client
+            let resp = client
                 .get(url)
                 .header(reqwest::header::ACCEPT, accept)
                 .send()
-                .map_err(|e| err!(Network, "GET {url}: {e}"))?;
+                .map_err(|e| err!(Network, "GET {url}: {}", chain(&e)))?;
             let code = resp.status().as_u16();
             if !matches!(code, 429 | 503) || attempt == 2 {
                 break resp;
@@ -88,10 +214,17 @@ impl Http {
             .unwrap_or("")
             .to_string();
         let url_final = resp.url().to_string();
-        let body = resp
-            .bytes()
-            .map_err(|e| err!(Network, "GET {url}: {e}"))?
-            .to_vec();
+        let mut body = Vec::new();
+        resp.take(MAX_BODY + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| err!(Network, "GET {url}: {e}"))?;
+        if body.len() as u64 > MAX_BODY {
+            return Err(err!(
+                Network,
+                "GET {url}: larger than {} MB",
+                MAX_BODY >> 20
+            ));
+        }
         Ok(Response {
             url: url_final,
             content_type,
@@ -104,6 +237,18 @@ impl Http {
             &self.get(url, "application/json")?.body,
         )?)
     }
+}
+
+/// An error with its causes, so "redirected to an address on the local network" is not hidden
+/// behind reqwest's "error following redirect".
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    out
 }
 
 /// Metadata for a new item, plus where its files can be fetched.
@@ -425,6 +570,16 @@ pub fn title_in_text(title: &str, text: &str) -> bool {
     words.len() >= 2 && hits as f64 / words.len() as f64 >= 0.85
 }
 
+/// Whether a PDF's first pages show `title`. None when that can't be told: poppler is missing,
+/// or the PDF has little or no text (a scan).
+pub fn pdf_has_title(path: &Path, title: &str) -> Option<bool> {
+    let t = pdf_text(path)?;
+    if t.first_pages.split_whitespace().count() < 50 {
+        return None;
+    }
+    Some(title_in_text(title, &t.first_pages))
+}
+
 /// PDF info titles are often junk ("Microsoft Word - draft3.docx").
 fn plausible_title(t: &str) -> bool {
     let l = t.to_lowercase();
@@ -556,6 +711,81 @@ pub fn resolve_pdf(http: &Http, path: &Path) -> Result<Resolved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses() {
+        for local in [
+            "localhost",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.1",
+            "172.16.5.5",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "[::1]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "router",
+            "nas.local",
+            "x.internal",
+            "Printer.LAN.",
+        ] {
+            assert!(local_host(local), "{local}");
+        }
+        for public in [
+            "arxiv.org",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "[2606:4700::1]",
+        ] {
+            assert!(!local_host(public), "{public}");
+        }
+        // A name that resolves to this computer gets no address from the public lookup.
+        assert!(PublicOnly::lookup("localhost").is_err());
+    }
+
+    /// A link found in a page may not reach the local network, unless the page is on that
+    /// same host; an address the user gave may.
+    #[test]
+    fn found_links_stay_public() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let _ = match req.url() {
+                    "/moved" => {
+                        let to = tiny_http::Header::from_bytes("Location", "/file").unwrap();
+                        req.respond(tiny_http::Response::empty(302).with_header(to))
+                    }
+                    _ => req.respond(tiny_http::Response::from_string("hello")),
+                };
+            }
+        });
+        let http = Http::new(&Config::default()).unwrap();
+        let file = format!("{base}/file");
+        assert_eq!(
+            http.get(&format!("{base}/moved"), "*/*").unwrap().body,
+            b"hello"
+        );
+        for page in [
+            None,
+            Some("https://evil.example/paper"),
+            Some("http://localhost/x"),
+        ] {
+            let e = http.get_found(&file, "*/*", page).err().expect("refused");
+            assert!(e.message.contains("local network"), "{}", e.message);
+        }
+        let own = format!("{base}/paper.html");
+        assert_eq!(
+            http.get_found(&file, "*/*", Some(&own)).unwrap().body,
+            b"hello"
+        );
+        assert!(http.get_found("file:///etc/passwd", "*/*", None).is_err());
+    }
 
     #[test]
     fn atom() {

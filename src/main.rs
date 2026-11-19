@@ -4,7 +4,7 @@ use stacks::index::Query;
 use stacks::ingest::{self, AddOptions};
 use stacks::library::{AGENTS_MD, CONTENT, META, NOTES};
 use stacks::ops::{self, ReadOpts};
-use stacks::{export, worker, Library, Result};
+use stacks::{export, extension, worker, Library, Result};
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -140,6 +140,19 @@ enum Cmd {
         #[arg(long)]
         bind: Option<String>,
     },
+    /// Install the Chrome button: write the extension to a folder and open Chrome's extensions
+    /// page (Chrome needs one manual step: drag the folder onto that page)
+    Extension {
+        /// Folder to write the extension to (default: a per-user data folder)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Browser to open (macOS: app name such as "Brave Browser"; elsewhere: its command)
+        #[arg(long)]
+        browser: Option<String>,
+        /// Only write the files; open nothing
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Check converters, tools and library consistency
     Doctor,
 }
@@ -190,6 +203,9 @@ struct SearchArgs {
     /// Only items with no chosen cover figure (see `stacks set <key> cover`)
     #[arg(long)]
     no_cover: bool,
+    /// Only papers still waiting for their PDF (items with no stored file)
+    #[arg(long)]
+    waiting: bool,
     /// Conversion status: none | pending | running | done | failed
     #[arg(long)]
     status: Option<String>,
@@ -355,6 +371,7 @@ fn run(cli: Cli) -> Result<()> {
                 year_to: year_to.map(|y| y as i64),
                 needs_review: s.needs_review,
                 no_cover: s.no_cover,
+                waiting: s.waiting,
                 marks: None,
                 status: s.status.into_iter().collect(),
                 limit: s.limit,
@@ -509,6 +526,15 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Guide => print_text(AGENTS_MD),
+
+        Cmd::Extension {
+            dir,
+            browser,
+            no_open,
+        } => {
+            let dir = dir.unwrap_or_else(extension::default_dir);
+            print_json(extension::install(&dir, browser.as_deref(), !no_open)?);
+        }
 
         Cmd::Jobs => {
             let lib = open()?;

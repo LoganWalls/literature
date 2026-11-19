@@ -9,6 +9,8 @@ pub enum Code {
     NotFound,
     Conflict,
     NotReady,
+    /// A web request from somewhere `stacks serve` does not answer to.
+    Forbidden,
     Network,
     Converter,
     Config,

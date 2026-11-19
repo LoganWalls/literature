@@ -27,6 +27,8 @@ pub struct Web {
     pub bind: String,
     /// Tags under this prefix are shown as collections (`collection/ethics/...`).
     pub collections: String,
+    /// Names the server answers to besides IP addresses and `localhost`.
+    pub hosts: Vec<String>,
 }
 
 impl Default for Web {
@@ -34,6 +36,7 @@ impl Default for Web {
         Web {
             bind: "127.0.0.1:7878".into(),
             collections: "collection".into(),
+            hosts: Vec::new(),
         }
     }
 }

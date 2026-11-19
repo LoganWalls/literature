@@ -1,12 +1,14 @@
 //! `stacks serve`: the web UI. The page, script and stylesheet are embedded in the binary; the
-//! rest is a small JSON API over the library. There is no login (see `[web] bind`), so writes
-//! must be JSON posts, which a page on another origin cannot send without a CORS preflight.
+//! rest is a small JSON API over the library. There is no login (see `[web] bind`), so the
+//! server keeps other web sites out itself: see `guard`, and writes must be JSON posts, which a
+//! page on another origin cannot send without a CORS preflight.
 
 use crate::error::{Code, Result};
 use crate::ident;
 use crate::index::{Hit, Query};
+use crate::ingest::{self, Capture};
 use crate::library::{Library, CONTENT, NOTES};
-use crate::meta::{Meta, Name};
+use crate::meta::{Conversion, Meta, Name, Status};
 use crate::ops;
 use crate::outline::{self, body_start};
 use crate::util::collapse_ws;
@@ -49,6 +51,9 @@ const THREADS: usize = 4;
 /// Marks around matched terms in passages; the page turns them into `<mark>`.
 const MARK: (&str, &str) = ("\u{e000}", "\u{e001}");
 const MAX_RESULTS: usize = 40;
+/// Largest JSON body: ordinary writes, and ones that carry a page or a PDF (base64).
+const BODY_MAX: u64 = 8 << 20;
+const UPLOAD_MAX: u64 = 256 << 20;
 
 enum Reply {
     Data {
@@ -104,48 +109,121 @@ fn work(server: &Server, root: &Path) {
     }
 }
 
+/// What the library page may load and run: its own files, the fonts and the math typesetter
+/// it names, and images. Text converted from the web is sanitized (`render`); this is the
+/// second barrier, so that a script slipping through would still not run.
+const PAGE_POLICY: &str = "default-src 'self'; \
+    script-src 'self' https://cdn.jsdelivr.net/npm/katex@0.16.11/; \
+    style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net/npm/katex@0.16.11/; \
+    font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net/npm/katex@0.16.11/; \
+    img-src 'self' data: http: https:; connect-src 'self'; object-src 'none'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
+/// Headers on every reply: other sites may not embed anything served here (in a frame, or as
+/// an image or script to probe what the library holds), and links out do not say where the
+/// reader came from.
+fn shielded<R: std::io::Read>(resp: Response<R>, ctype: &str, policy: Option<&str>) -> Response<R> {
+    let header = |k: &str, v: &str| Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header");
+    let resp = resp
+        .with_header(header("Content-Type", ctype))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "SAMEORIGIN"))
+        .with_header(header("Cross-Origin-Resource-Policy", "same-origin"))
+        .with_header(header("Referrer-Policy", "same-origin"));
+    match policy {
+        Some(p) => resp.with_header(header("Content-Security-Policy", p)),
+        None => resp,
+    }
+}
+
 fn respond(req: Request, reply: Result<Reply>) {
     let header = |k: &str, v: &str| Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header");
-    let nosniff = header("X-Content-Type-Options", "nosniff");
     let _ = match reply {
         Ok(Reply::Data { ctype, body }) => req.respond(
-            Response::from_data(body)
-                .with_header(header("Content-Type", ctype))
-                .with_header(header("Cache-Control", "no-cache"))
-                .with_header(nosniff),
+            shielded(Response::from_data(body), ctype, Some(PAGE_POLICY))
+                .with_header(header("Cache-Control", "no-cache")),
         ),
         Ok(Reply::File {
             file,
             ctype,
             sandbox,
-        }) => {
-            let mut resp = Response::from_file(file)
-                .with_header(header("Content-Type", ctype))
-                .with_header(header("Cache-Control", "private, max-age=300"))
-                .with_header(nosniff);
-            if sandbox {
-                resp = resp.with_header(header("Content-Security-Policy", "sandbox"));
-            }
-            req.respond(resp)
-        }
+        }) => req.respond(
+            shielded(
+                Response::from_file(file),
+                ctype,
+                sandbox.then_some("sandbox"),
+            )
+            .with_header(header("Cache-Control", "private, max-age=300")),
+        ),
         Err(e) => {
             let status = match e.code {
                 Code::InvalidInput => 400,
+                Code::Forbidden => 403,
                 Code::NotFound => 404,
                 Code::Conflict | Code::NotReady => 409,
                 _ => 500,
             };
+            let body = json!({ "error": e }).to_string();
             req.respond(
-                Response::from_data(json!({ "error": e }).to_string())
-                    .with_status_code(status)
-                    .with_header(header("Content-Type", "application/json"))
-                    .with_header(nosniff),
+                shielded(Response::from_data(body), "application/json", None)
+                    .with_status_code(status),
             )
         }
     };
 }
 
+/// Refuse requests that a page on some other web site could be making. There is no login, so
+/// these two checks are what keeps other sites out:
+/// - `Host` must be an IP address, `localhost` or a name listed in `[web] hosts`. A page on
+///   evil.example whose name is re-pointed at 127.0.0.1 ("DNS rebinding") would otherwise be
+///   able to read and change the library; it still sends `Host: evil.example`.
+/// - A request that changes something must not come from another site's page (`Origin`). The
+///   browser button is allowed: it is an extension the user installed.
+fn guard(req: &Request, hosts: &[String]) -> Result<()> {
+    let header = |name: &'static str| {
+        (req.headers().iter())
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().trim().to_ascii_lowercase())
+    };
+    let host = header("Host").unwrap_or_default();
+    if !known_host(&host, hosts) {
+        return Err(err!(
+            Forbidden,
+            "stacks does not answer to the name '{host}'. Use its IP address or localhost, or add the name to [web] hosts in stacks.toml"
+        ));
+    }
+    if *req.method() == Method::Get {
+        return Ok(());
+    }
+    match header("Origin") {
+        None => Ok(()),
+        Some(o) if o.starts_with("chrome-extension://") => Ok(()),
+        Some(o) if (o.strip_prefix("http://").or(o.strip_prefix("https://"))) == Some(&host) => {
+            Ok(())
+        }
+        Some(o) => Err(err!(Forbidden, "requests from {o} are not accepted")),
+    }
+}
+
+/// Whether a `Host` header (`name` or `name:port`) names this server: an IP address,
+/// `localhost`, or one of `extra`.
+fn known_host(host: &str, extra: &[String]) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => host,
+        },
+    };
+    let name = name.trim_end_matches('.');
+    name.parse::<std::net::IpAddr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || extra.iter().any(|h| h.trim().eq_ignore_ascii_case(name))
+}
+
 fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
+    guard(req, &lib.config.web.hosts)?;
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let segs: Vec<String> = path
@@ -172,23 +250,34 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
             &param(query, "title"),
             param(query, "year").parse().ok(),
         )?),
+        (Method::Get, ["api", "waiting"]) => data(waiting(lib)?),
+        (Method::Post, ["api", "capture"]) => data(capture(lib, &read_json(req, UPLOAD_MAX)?)?),
         (Method::Get, ["api", "items", key]) => data(detail(lib, item_key(lib, key)?)?),
         (Method::Get, ["api", "items", key, "content"]) => data(content(lib, item_key(lib, key)?)?),
         (Method::Post, ["api", "items", key, action]) => {
             let key = item_key(lib, key)?;
-            let body = read_json(req)?;
-            let strings = |name: &str| -> Vec<String> {
-                let list = body[name].as_array().map(Vec::as_slice).unwrap_or_default();
-                list.iter()
-                    .filter_map(Json::as_str)
-                    .map(|t| t.trim().trim_start_matches('#').to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect()
+            let limit = if *action == "pdf" {
+                UPLOAD_MAX
+            } else {
+                BODY_MAX
             };
+            let body = read_json(req, limit)?;
             match *action {
                 "status" => set_status(lib, key, body["status"].as_str())?,
                 "tags" => {
-                    ops::tag(lib, key, &strings("add"), &strings("remove"))?;
+                    ops::tag(lib, key, &strings(&body, "add"), &strings(&body, "remove"))?;
+                }
+                // A PDF for this item, e.g. one the browser button downloaded. Unless forced,
+                // it is refused (409) when its first pages do not show the item's title.
+                "pdf" => {
+                    let source = body["source"].as_str().map(str::to_string);
+                    let check = body["force"].as_bool() != Some(true);
+                    let res = ingest::attach_pdf(lib, key, pdf_bytes(&body)?, source, check)?;
+                    start_worker(lib, &res.conversion)?;
+                }
+                "remove" => {
+                    ops::trash(lib, key)?;
+                    return data(json!({ "removed": key }));
                 }
                 "notes" => {
                     let text = body["text"]
@@ -222,7 +311,7 @@ fn asset(name: &str) -> Result<Reply> {
 
 /// A request body as JSON. Requiring the JSON content type keeps other sites' pages from
 /// posting here: browsers only send it cross-origin after a preflight, which gets a 404.
-fn read_json(req: &mut Request) -> Result<Json> {
+fn read_json(req: &mut Request, limit: u64) -> Result<Json> {
     let is_json = req
         .headers()
         .iter()
@@ -234,8 +323,81 @@ fn read_json(req: &mut Request) -> Result<Json> {
         ));
     }
     let mut body = Vec::new();
-    req.as_reader().take(8 << 20).read_to_end(&mut body)?;
+    req.as_reader().take(limit + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > limit {
+        return Err(err!(InvalidInput, "request body over {} MB", limit >> 20));
+    }
     serde_json::from_slice(&body).map_err(|e| err!(InvalidInput, "bad JSON body: {e}"))
+}
+
+/// A list of strings in a JSON body (tags, with or without a leading `#`).
+fn strings(body: &Json, name: &str) -> Vec<String> {
+    let list = body[name].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter_map(Json::as_str)
+        .map(|t| t.trim().trim_start_matches('#').to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// The base64 `pdf` field of a JSON body.
+fn pdf_bytes(body: &Json) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let text = body["pdf"]
+        .as_str()
+        .ok_or_else(|| err!(InvalidInput, "expected {{\"pdf\": <base64>}}"))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|e| err!(InvalidInput, "pdf is not valid base64: {e}"))
+}
+
+/// Start the conversion worker if something was just queued.
+fn start_worker(lib: &Library, conversion: &Conversion) -> Result<()> {
+    if conversion.status == Status::Pending {
+        crate::worker::spawn(lib, &std::env::current_exe()?)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding items (the browser button)
+
+/// Save what a browser tab shows: `{url, html?, pdf?, tags?}`. `html` is the page as rendered,
+/// `pdf` (base64) the PDF in the tab. Replies with the `add` result and the item's details.
+fn capture(lib: &Library, body: &Json) -> Result<Json> {
+    let url = body["url"]
+        .as_str()
+        .ok_or_else(|| err!(InvalidInput, "capture: expected {{\"url\": ...}}"))?;
+    let c = Capture {
+        url: url.into(),
+        html: body["html"].as_str().map(str::to_string),
+        pdf: body["pdf"]
+            .is_string()
+            .then(|| pdf_bytes(body))
+            .transpose()?,
+        tags: strings(body, "tags"),
+    };
+    let res = ingest::capture(lib, c)?;
+    start_worker(lib, &res.conversion)?;
+    Ok(json!({ "item": detail(lib, &res.key)?, "result": res }))
+}
+
+/// Papers still waiting for their PDF, newest first, each with the address to get it from.
+fn waiting(lib: &Library) -> Result<Json> {
+    let hits = lib.index.search(&Query {
+        waiting: true,
+        ..Query::default()
+    })?;
+    let items: Vec<Json> = (hits.iter())
+        .map(|h| {
+            let m = lib.load(&h.key).ok();
+            let doi = m.as_ref().and_then(|m| m.doi.as_ref());
+            let url = (doi.map(|d| format!("https://doi.org/{d}")))
+                .or_else(|| m.as_ref().and_then(|m| m.url.clone()));
+            json!({ "key": h.key, "title": h.title, "authors": h.authors, "year": h.year, "url": url })
+        })
+        .collect();
+    Ok(json!({ "count": items.len(), "items": items }))
 }
 
 /// An existing item's key from a URL segment.
@@ -538,6 +700,7 @@ fn detail(lib: &Library, key: &str) -> Result<Json> {
         "has_content": text.is_some(),
         "added": m.stacks.added,
         "needs_review": m.stacks.needs_review,
+        "waiting": m.stacks.files.is_empty(),
     }))
 }
 
@@ -588,16 +751,33 @@ fn set_status(lib: &Library, key: &str, status: Option<&str>) -> Result<()> {
     lib.save(&m)
 }
 
-/// Makes relative image links in an item's markdown point at its folder.
-fn item_images(
+/// Rewrites attributes of an item's rendered markdown:
+/// - relative image links point at the item's folder;
+/// - ids, and the in-document links to them, get an `n-` prefix (all but the heading ids
+///   `s<N>` that `render` sets), so text from the web cannot carry an id the page itself uses
+///   and have the page draw into it.
+fn item_attrs(
     base: String,
 ) -> impl for<'u> Fn(&str, &str, &'u str) -> Option<Cow<'u, str>> + Send + Sync + 'static {
+    let own = |id: &str| {
+        id.strip_prefix('s')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
     move |element, attribute, value| {
         let relative = !value.contains(':') && !value.starts_with(['/', '#']);
-        match (element, attribute) == ("img", "src") && relative {
-            true => Some(format!("{base}{}", value.trim_start_matches("./")).into()),
-            false => Some(value.into()),
-        }
+        Some(match (element, attribute) {
+            ("img", "src") if relative => {
+                format!("{base}{}", value.trim_start_matches("./")).into()
+            }
+            (_, "id") if !own(value) => format!("n-{value}").into(),
+            ("a", "href") => match value.strip_prefix('#') {
+                Some(id) if !id.is_empty() && !id.starts_with('/') && !own(id) => {
+                    format!("#n-{id}").into()
+                }
+                _ => value.into(),
+            },
+            _ => value.into(),
+        })
     }
 }
 
@@ -632,7 +812,7 @@ fn render(markdown: &str, key: &str, ids: bool) -> String {
     html::push_html(&mut out, events);
     ammonia::Builder::default()
         .add_generic_attributes(["id", "class"])
-        .attribute_filter(item_images(format!("/files/{}/", encode(key))))
+        .attribute_filter(item_attrs(format!("/files/{}/", encode(key))))
         .clean(&out)
         .to_string()
 }
@@ -721,6 +901,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosts() {
+        let extra = ["Mac.tail1234.ts.net".to_string()];
+        for ok in [
+            "127.0.0.1:7878",
+            "localhost:7878",
+            "localhost",
+            "[::1]:7878",
+            "192.168.1.20:7878",
+            "app.localhost:7878",
+            "mac.tail1234.ts.net:7878",
+        ] {
+            assert!(known_host(ok, &extra), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example:7878",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:7878",
+            "mac",
+        ] {
+            assert!(!known_host(bad, &extra), "{bad}");
+        }
+    }
+
+    #[test]
     fn urls() {
         assert_eq!(decode("a%20b+c%2", false), "a b+c%2");
         assert_eq!(param("x=1&q=loss+aver%23", "q"), "loss aver#");
@@ -742,6 +947,43 @@ mod tests {
         assert!(html.contains(r#"src="/files/key/images/a.png""#), "{html}");
         assert!(html.contains("math-inline"), "{html}");
         assert!(!html.contains("script"), "{html}");
+    }
+
+    /// Ids from the text cannot collide with ids the page uses; links to them still work.
+    #[test]
+    fn content_ids() {
+        let html = render(
+            "# T\n\n<div id=\"detail\">x</div>\n\n[a](#detail) [b](#s1) [c](#/?q=x) note[^1]\n\n[^1]: n\n",
+            "key",
+            true,
+        );
+        assert!(html.contains(r#"<div id="n-detail">"#), "{html}");
+        assert!(html.contains(r##"href="#n-detail""##), "{html}");
+        assert!(
+            html.contains(r##"href="#s1""##) && html.contains(r#"id="s1""#),
+            "{html}"
+        );
+        assert!(html.contains(r##"href="#/?q=x""##), "{html}");
+        assert!(
+            html.contains(r##"href="#n-1""##) && html.contains(r#"id="n-1""#),
+            "{html}"
+        );
+    }
+
+    /// The page may load the math typesetter and fonts it asks for, and nothing else.
+    #[test]
+    fn page_policy() {
+        let app = ASSETS.iter().find(|a| a.0 == "app.js").unwrap().2;
+        let katex = re!(r"const KATEX = '(https://[^']+/)dist/")
+            .captures(app)
+            .unwrap();
+        assert!(PAGE_POLICY.contains(&format!("script-src 'self' {};", &katex[1])));
+        assert!(
+            !PAGE_POLICY.contains("\n") && !PAGE_POLICY.contains("  "),
+            "{PAGE_POLICY}"
+        );
+        let page = ASSETS.iter().find(|a| a.0 == "index.html").unwrap().2;
+        assert!(!page.contains("<script>") && !page.contains(" onclick="));
     }
 
     #[test]

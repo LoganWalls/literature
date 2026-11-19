@@ -221,7 +221,7 @@ function drawDetail(d) {
       ${row('Published in', esc(d.venue))}${row('Volume', esc(d.volume))}${row('Issue', esc(d.issue))}${row('Pages', esc(d.pages))}
       ${row('Date', esc(d.date))}${row('Publisher', esc(d.publisher))}${row('Type', esc(d.type))}
       ${row('DOI', d.doi && link('https://doi.org/' + d.doi, d.doi))}${row('arXiv', d.arxiv && link('https://arxiv.org/abs/' + d.arxiv, d.arxiv))}
-      ${row('Link', d.url && link(d.url, d.url.replace(/^https?:\/\/(www\.)?/, '')))}
+      ${row('Link', d.url && (/^https?:\/\//i.test(d.url) ? link(d.url, d.url.replace(/^https?:\/\/(www\.)?/i, '')) : esc(d.url)))}
       ${row('Citekey', `<code>${esc(d.key)}</code>`)}${row('Added', esc((d.added || '').slice(0, 10)))}
       ${row('Files', d.files.map((f) => link(f.url, f.path)).join(', '))}
     </dl></section>`;

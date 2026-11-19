@@ -55,6 +55,20 @@ stacks tag add <key> status/read
   - `stacks set <key> issued 2019-05`
   - `stacks set <key> needs_review false`
 
+## Papers waiting for their PDF
+
+An item is only useful with its full text. `add` prints `"waiting": true` when a paper was
+created without a file: stacks found no open-access PDF, or the publisher blocked the download
+(paywall, bot check). Do not try to get around that. Instead:
+
+- Tell the user the paper is waiting and give them its link (`URL` or `https://doi.org/<DOI>`
+  from `stacks show <key>`). When they open it in Chrome and click the Stacks button, the browser
+  downloads the PDF with their logins and the item is completed.
+- If the user gives you the PDF, `stacks add <file>` finds the waiting item by DOI, arXiv id or
+  title and stores the file in it (`"status": "merged"`). If it creates a second item instead
+  (the PDF had no identifier), remove that one and use `stacks attach <key> <file>`.
+- `stacks list --waiting` lists every paper still waiting.
+
 ## Cover figures
 
 The web UI (`stacks serve`) shows one figure per item as its cover. Choose it once an item has
@@ -90,6 +104,7 @@ stacks search loss aversion --tag project/thesis --year 2015..2020
 stacks search 'trans*' --raw          # raw FTS5 syntax: OR, NEAR, "phrases", prefix*
 stacks list --tag status/to-read      # tags are hierarchical: a prefix matches children
 stacks list --needs-review
+stacks list --waiting                 # papers with no PDF yet
 stacks tags --prefix project/
 ```
 

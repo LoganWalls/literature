@@ -398,7 +398,7 @@ fn store_image(
                 .ok()?
                 .into(),
         };
-        let r = http.get(&url, "image/*").ok()?;
+        let r = http.get_found(&url, "image/*", base_url).ok()?;
         if !r.content_type.starts_with("image/") && !looks_like_image(&r.body) {
             return None;
         }

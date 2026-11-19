@@ -375,6 +375,17 @@ fn web_item_rename_export() {
 
 /// One HTTP/1.1 request to the web UI; returns (status, headers + body).
 fn http(addr: &str, method: &str, path: &str, json: Option<&str>) -> (u16, String) {
+    http_as(addr, &format!("Host: {addr}\r\n"), method, path, json)
+}
+
+/// Like `http`, with the given `Host` (and any other) header lines.
+fn http_as(
+    addr: &str,
+    headers: &str,
+    method: &str,
+    path: &str,
+    json: Option<&str>,
+) -> (u16, String) {
     use std::io::{Read, Write};
     let mut conn = std::net::TcpStream::connect(addr).expect("connect");
     let body = json.unwrap_or("");
@@ -385,7 +396,7 @@ fn http(addr: &str, method: &str, path: &str, json: Option<&str>) -> (u16, Strin
     };
     write!(
         conn,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{ctype}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\n{headers}Connection: close\r\n{ctype}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -399,9 +410,96 @@ fn http(addr: &str, method: &str, path: &str, json: Option<&str>) -> (u16, Strin
     (status, out)
 }
 
+/// Start `stacks serve` on a free port; returns the process and its address.
+fn serve(lib: &Path) -> (std::process::Child, String) {
+    use std::io::BufRead;
+    let mut server = Command::new(env!("CARGO_BIN_EXE_stacks"))
+        .arg("--library")
+        .arg(lib)
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let mut line = String::new();
+    std::io::BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let hello: Value = serde_json::from_str(&line).expect("serve prints its address");
+    let addr = hello["serving"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .to_string();
+    (server, addr)
+}
+
+/// The JSON body of a response from `http`.
+fn body_json(text: &str) -> Value {
+    serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+/// The server has no login, so it must refuse what a page on another site could send.
+#[test]
+fn web_refuses_other_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    ok(&lib, &["init", lib.to_str().unwrap()]);
+    let (mut server, addr) = serve(&lib);
+    let port = addr.rsplit(':').next().unwrap();
+    let tags = Some(r#"{"add": ["x"]}"#);
+
+    // A site whose name was re-pointed at this computer still sends its own name.
+    let evil = format!("Host: evil.example:{port}\r\n");
+    let (status, text) = http_as(&addr, &evil, "GET", "/api/home", None);
+    assert_eq!(status, 403, "{text}");
+    assert_eq!(body_json(&text)["error"]["code"], "forbidden");
+
+    // No reply may be embedded by another site, and the page runs only its own scripts.
+    for path in ["/", "/api/home", "/api/items/none"] {
+        let (_, text) = http_as(&addr, "Host: localhost\r\n", "GET", path, None);
+        let head = text.split("\r\n\r\n").next().unwrap().to_lowercase();
+        for want in [
+            "x-frame-options: sameorigin",
+            "cross-origin-resource-policy: same-origin",
+            "x-content-type-options: nosniff",
+        ] {
+            assert!(head.contains(want), "{path}: {head}");
+        }
+        let policy = head.contains("content-security-policy: default-src 'self'");
+        assert_eq!(policy, path != "/api/items/none", "{path}: {head}");
+    }
+    assert_eq!(http_as(&addr, &evil, "GET", "/", None).0, 403);
+    assert_eq!(http_as(&addr, "", "GET", "/api/home", None).0, 403);
+
+    // Addresses and localhost are answered; other names once listed in stacks.toml.
+    let local = format!("Host: localhost:{port}\r\n");
+    assert_eq!(http_as(&addr, &local, "GET", "/api/home", None).0, 200);
+    assert_eq!(http(&addr, "GET", "/api/home", None).0, 200);
+
+    // Changes: fine from the page itself and from the browser button, refused from elsewhere.
+    let from = |origin: &str| format!("Host: {addr}\r\nOrigin: {origin}\r\n");
+    let post = |headers: &str| http_as(&addr, headers, "POST", "/api/items/nope/tags", tags).0;
+    assert_eq!(post(&from(&format!("http://{addr}"))), 404);
+    assert_eq!(post(&from("chrome-extension://abcdefghijklmnop")), 404);
+    assert_eq!(post(&from("https://evil.example")), 403);
+    assert_eq!(post(&from("null")), 403);
+    server.kill().unwrap();
+
+    let toml = std::fs::read_to_string(lib.join("stacks.toml")).unwrap();
+    assert!(toml.contains("hosts = []"));
+    std::fs::write(
+        lib.join("stacks.toml"),
+        toml.replace("hosts = []", "hosts = [\"Mac.Example.net\"]"),
+    )
+    .unwrap();
+    let (mut server, addr) = serve(&lib);
+    let named = "Host: mac.example.net:7878\r\n";
+    assert_eq!(http_as(&addr, named, "GET", "/api/home", None).0, 200);
+    server.kill().unwrap();
+}
+
 #[test]
 fn web_ui_api() {
-    use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("lib");
     ok(&lib, &["init", lib.to_str().unwrap()]);
@@ -449,27 +547,9 @@ fn web_ui_api() {
     ok(&lib, &["set", key, "cover", "images/fig1.png"]);
     assert_eq!(ok(&lib, &["list", "--no-cover"])["count"], 0);
 
-    let mut server = Command::new(env!("CARGO_BIN_EXE_stacks"))
-        .arg("--library")
-        .arg(&lib)
-        .args(["serve", "--bind", "127.0.0.1:0"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("serve");
-    let mut line = String::new();
-    std::io::BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let hello: Value = serde_json::from_str(&line).expect("serve prints its address");
-    let addr = hello["serving"]
-        .as_str()
-        .unwrap()
-        .trim_start_matches("http://")
-        .to_string();
+    let (mut server, addr) = serve(&lib);
     let get = |path: &str| http(&addr, "GET", path, None);
-    let json = |text: &str| -> Value {
-        serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap()
-    };
+    let json = body_json;
 
     let (code, page) = get("/");
     assert!(code == 200 && page.contains("<title>Stacks</title>"));
@@ -547,6 +627,138 @@ fn web_ui_api() {
         404
     );
     assert_eq!(get("/files/..%2f..%2fstacks.toml/x").0, 404);
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+/// What the browser button does: save a page, save a paper without its PDF, send the PDF
+/// afterwards, save a PDF tab, and undo a save.
+#[test]
+fn browser_capture() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    ok(&lib, &["init", lib.to_str().unwrap()]);
+    std::fs::write(
+        lib.join("stacks.toml"),
+        "[converters]\npdf = [\"converters/fake.sh\"]\nhtml = [\"converters/fake.sh\"]\n\n[network]\nenabled = false\n\n[tools]\nmonolith = \"\"\n",
+    )
+    .unwrap();
+    let fake = lib.join("converters/fake.sh");
+    std::fs::write(&fake, FAKE_CONVERTER).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (mut server, addr) = serve(&lib);
+    let post = |path: &str, body: Value| {
+        let (code, text) = http(&addr, "POST", path, Some(&body.to_string()));
+        (code, body_json(&text))
+    };
+    let get = |path: &str| body_json(&http(&addr, "GET", path, None).1);
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    use serde_json::json;
+
+    // A web page is stored as the browser sent it; saving it again adds nothing.
+    let page = json!({
+        "url": "https://blog.example.com/2024/05/widgets",
+        "html": "<html><head><title>Widget notes</title></head><body><p>Only the browser saw this.</p></body></html>",
+        "tags": ["status/to-read"],
+    });
+    let (code, saved) = post("/api/capture", page.clone());
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(saved["result"]["status"], "added", "{saved}");
+    assert_eq!(saved["item"]["kind"], "web");
+    assert_eq!(saved["item"]["status"], "to-read");
+    assert_eq!(saved["result"]["waiting"], false);
+    let web_key = saved["result"]["key"].as_str().unwrap().to_string();
+    let original = std::fs::read_to_string(lib.join("items").join(&web_key).join("original.html"));
+    assert!(original.unwrap().contains("Only the browser saw this."));
+    assert_eq!(post("/api/capture", page).1["result"]["status"], "exists");
+
+    // A paper's page without its PDF: the item waits.
+    let paper = json!({
+        "url": "https://journal.example.org/article/42",
+        "html": "<html><head><meta name=\"citation_title\" content=\"A Study of Widgets\">\
+                 <meta name=\"citation_author\" content=\"Smith, Ann\">\
+                 <meta name=\"citation_publication_date\" content=\"2020/03/01\"></head><body></body></html>",
+    });
+    let (code, saved) = post("/api/capture", paper);
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(saved["item"]["kind"], "paper", "{saved}");
+    assert_eq!(saved["result"]["waiting"], true, "{saved}");
+    let key = saved["result"]["key"].as_str().unwrap().to_string();
+    assert_eq!(key, "smith2020study");
+    let waiting = get("/api/waiting");
+    assert_eq!(waiting["count"], 1, "{waiting}");
+    assert_eq!(waiting["items"][0]["key"], key.as_str());
+    assert_eq!(
+        waiting["items"][0]["url"],
+        "https://journal.example.org/article/42"
+    );
+    assert_eq!(ok(&lib, &["list", "--waiting"])["count"], 1);
+
+    // The PDF arrives: only a real PDF is accepted, and the item stops waiting.
+    let pdf_route = format!("/api/items/{key}/pdf");
+    assert_eq!(
+        post(&pdf_route, json!({ "pdf": b64(b"<html>log in</html>") })).0,
+        400
+    );
+    // With poppler installed, the PDF of a different paper is refused.
+    if Command::new("pdftotext").arg("-v").output().is_ok() {
+        let wrong = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pdfs/buckwalter_2015_inability-obligation.pdf"
+        ))
+        .unwrap();
+        assert_eq!(post(&pdf_route, json!({ "pdf": b64(&wrong) })).0, 409);
+    }
+    let (code, detail) = post(
+        &pdf_route,
+        json!({ "pdf": b64(PDF), "source": "https://journal.example.org/article/42.pdf" }),
+    );
+    assert_eq!(code, 200, "{detail}");
+    assert_eq!(detail["waiting"], false);
+    assert_eq!(detail["original"]["label"], "PDF");
+    assert_eq!(get("/api/waiting")["count"], 0);
+
+    // A PDF tab with nothing to identify it: added, flagged for review.
+    let other: Vec<u8> = [PDF, b"% another file\n"].concat();
+    let (code, saved) = post(
+        "/api/capture",
+        json!({ "url": "https://files.example.org/papers/jones_2021_gizmos.pdf", "pdf": b64(&other) }),
+    );
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(saved["result"]["status"], "added", "{saved}");
+    assert_eq!(saved["result"]["needs_review"], true);
+    assert_eq!(saved["item"]["title"], "jones 2021 gizmos");
+    let pdf_key = saved["result"]["key"].as_str().unwrap().to_string();
+
+    // Let the queued conversions finish before the library is deleted.
+    for _ in 0..300 {
+        if ok(&lib, &["jobs"])["items"].as_array().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(text(&lib, &["read", &key]).contains("Widgets win."));
+
+    // Undo a save.
+    let (code, removed) = post(&format!("/api/items/{pdf_key}/remove"), json!({}));
+    assert_eq!(
+        (code, removed["removed"].as_str()),
+        (200, Some(pdf_key.as_str()))
+    );
+    assert_eq!(
+        http(&addr, "GET", &format!("/api/items/{pdf_key}"), None).0,
+        404
+    );
+    assert_eq!(
+        http(&addr, "GET", &format!("/api/items/{web_key}"), None).0,
+        200
+    );
 
     server.kill().unwrap();
     server.wait().unwrap();

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stacks</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path class="a" d="M25.5 7H11.5A4.5 4.5 0 0 0 7 11.2"/><path d="M12 16h8"/><path class="a" d="M6.5 25h14A4.5 4.5 0 0 0 25 20.8"/></svg>
+  <span class="brand">Stacks</span>
+  <a id="library" target="_blank" rel="noopener">Open library</a>
+</header>
+<main id="main" aria-live="polite"></main>
+<section id="waiting" hidden>
+  <h2>Waiting for PDF <span id="waiting-count"></span></h2>
+  <p class="hint">Open a paper, then click the button on its page or on its PDF.</p>
+  <ul id="waiting-list"></ul>
+</section>
+<details id="settings">
+  <summary>Settings</summary>
+  <label for="server">Address of <code>stacks serve</code></label>
+  <input id="server" type="url" spellcheck="false" placeholder="http://127.0.0.1:7878">
+  <p id="server-error" class="hint bad" hidden>Not a web address. It should look like http://127.0.0.1:7878.</p>
+  <p class="hint">Everything you save is sent to this address. Only change it to a computer you trust.</p>
+</details>
+<datalist id="alltags"></datalist>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -17,7 +17,8 @@ A local, single-user literature manager. Primarily academic papers, plus small a
 | Notes | One free-form `notes.md` per item. |
 | Duplicates | Detect on add (DOI, arXiv ID, normalized title+year) and merge: new file becomes an additional version of the existing item. |
 | Processing | `add` is fast; conversion runs in a background worker. The queue is the items whose `[stacks.conversion] status` is `pending`; there is no separate jobs table. |
-| Web capture | Single-file HTML snapshot (`monolith`) for public pages; ingest of user-saved HTML for login-walled pages. Later: fork of Obsidian Web Clipper posting to `stacks serve`. |
+| Web capture | Single-file HTML snapshot (`monolith`) for public pages; for login-walled pages, the page as the browser rendered it (sent by the browser button) or user-saved HTML. |
+| Adding items | An item is complete once stacks has its full text; a paper without a file is **waiting for PDF**. Three ways in: the Chrome button (`extension/`), PDFs dropped on the web page (not built yet), and `stacks add` by an agent. See "Adding items". |
 | Search | SQLite FTS5 in v1. Schema leaves room for local embeddings (sqlite-vec) later. |
 | Reading | `show` gives metadata + heading outline with token counts; `read` returns whole doc or chosen sections. |
 | Library | One library root, git-friendly (text files diff cleanly, index gitignored). Git is user-managed. |
@@ -116,6 +117,77 @@ Citekey: `{first author family}{year}{first significant title word}`, lowercased
 
 Flags: `--tag`, `--no-convert`, `--wait` (block until converted), `--key` (override citekey), `--file` (attach a user-saved HTML/PDF to a URL/DOI).
 
+## Adding items (decided 2026-11-18)
+
+Adding something is only useful with its full text, so everything is built around "a PDF (or a
+rendered page) arrives". A link alone is a shortcut that works when stacks can fetch the file
+itself (arXiv, open access).
+
+| Topic | Decision |
+|---|---|
+| Waiting | A paper with no stored file is "waiting for PDF": `waiting: true` in `add` output and item details, `stacks list --waiting`, `GET /api/waiting`. A PDF that arrives later for the same paper is stored in it by the usual duplicate matching. |
+| Browser | Chrome and Chromium-based browsers only: `extension/` (Manifest V3), loaded unpacked. `stacks extension` writes the files (carried inside the binary) to a per-user folder, opens `chrome://extensions` and shows the folder; the user turns on "Developer mode" and drags the folder in. Branded Chrome ignores `--load-extension` since version 137, so a command cannot do that last step. |
+| Connection | The button posts to `stacks serve` (default `http://127.0.0.1:7878`, changeable in the popup). The user keeps the server running; the popup says so when nothing answers. No password, like the rest of the web UI. |
+| Button on a PDF tab | The browser re-reads the PDF (from its cache, with the user's logins) and sends it; stacks identifies it like a local PDF. |
+| Button on a paper's page | The rendered page is sent; stacks reads the paper's details from it and fetches the PDF itself when it can. If the paper is still waiting, the extension downloads the page's PDF links as the user and sends the first one whose first pages show the paper's title. If none works, the paper stays waiting and the popup says so. |
+| Button on any other page | The page as rendered is stored as the web item's original, so login-walled and script-rendered pages keep their content. |
+| Tags | One click saves with `status/to-read`; the popup then offers status, tags and Remove (only for an item it just added). |
+| PDF with no DOI or arXiv number | Added at once with `needs_review = true`; the popup flags it. A field to paste a DOI is not built yet. |
+| Agent and paywalls | `stacks add <link>` that cannot get the PDF leaves the paper waiting; the agent tells the user to open the link in Chrome and click the button. |
+| Waiting list | In the popup (with a count on the toolbar button) and for agents via `stacks list --waiting`. Not on the web home page. |
+| Phone | Nothing built: the user messages a Claude session on the Mac. |
+| Other ways in | Dropping PDFs on the web page (planned, will use `POST /api/capture` and `POST /api/items/<key>/pdf`); handing a file or link to an agent (`stacks add`). |
+
+How a click travels: the popup asks the extension's background worker to save the tab, so the
+save finishes even if the popup closes. The worker runs `readPage` in the tab (address, whether
+it is a PDF, candidate PDF links from `citation_pdf_url`, `<link rel=alternate
+type=application/pdf>` and links labelled as PDFs, the rendered HTML), posts to
+`/api/capture`, and, for a waiting paper, tries the PDF links through `/api/items/<key>/pdf`.
+The extension needs access to all web sites (`http` and `https` only) to download PDFs with the
+user's cookies; it only acts on a click.
+
+Security (reviewed twice, 2026-11-19). The page being saved is not trusted, and neither is any other
+web site:
+
+- `stacks serve` has no login, so it refuses what another site's page could send. `Host` must
+  be an IP address, `localhost` or a name in `[web] hosts`; this stops a site whose name is
+  re-pointed at 127.0.0.1 (DNS rebinding) from reading or changing the library. Requests that
+  change something are refused when their `Origin` is another site; `chrome-extension://`
+  origins are accepted. Both checks are in `guard` in `src/web.rs`.
+- PDF links come from the page. The extension does not download a link that points at this
+  computer or the local network unless the page is served from that same host and port, applies
+  the same rule to where a redirect ended, stops at 150 MB or two minutes, and drops anything
+  that is not a PDF.
+- stacks itself also follows links it did not get from the user: the PDF a page or a lookup
+  service names, and the images of a converted page. `Http::get_found` in `src/remote.rs` is
+  for those. It refuses local addresses (unless the page is on that same host), leaves local
+  addresses out of name lookups so a public name pointed at 127.0.0.1 gets no connection, and
+  refuses redirects into the local network. `Http::get`, for addresses the user gave, may reach
+  the local network but refuses a redirect from a public address into it. Every download stops
+  at 256 MB.
+- Saved pages are served with `Content-Security-Policy: sandbox`, so scripts in them do not run.
+  The popup builds its display from text nodes only and links only to `http(s)` addresses.
+- Every reply from `stacks serve` forbids other sites from embedding it (`X-Frame-Options`,
+  `Cross-Origin-Resource-Policy`). The library page carries a content security policy
+  (`PAGE_POLICY` in `src/web.rs`): only its own scripts and the math typesetter run. The policy
+  names the KaTeX version, so change both together (a test checks this).
+- Ids in converted text get an `n-` prefix, so the text cannot carry an id the page uses.
+- Accepted risk: saving a web page runs monolith, which downloads the page's images and styles
+  itself. A page can point those at the local network, directly or through a redirect, and
+  monolith will request them. Nothing comes back to the page; the result lands in the saved
+  copy. monolith has no option to prevent this short of `-I`, which saves pages without images
+  or styles. (monolith does ignore `file:` links in a page from the web; checked with 2.12.0.)
+- Accepted risk: a page the user clicks the button on can make the extension download a PDF
+  from another site with the user's logins, by redirecting one of its own links. The file goes
+  only to the user's own library; the title check makes a wrong file unlikely, not impossible.
+  Publishers redirect to other hosts for real PDFs, so this cannot be blocked without breaking
+  the main use.
+- Saving a page stores what the browser shows, including anything private on it.
+
+Not verified: PDF download on publisher sites that need a login (only arXiv and PLOS pages were
+tried), and the viewer-to-file address rewrites for Wiley and Atypon journals in
+`extension/background.js`.
+
 ## Conversion
 
 Converters are external commands with a fixed contract:
@@ -169,7 +241,11 @@ worker threads, each with its own `Library` handle; each syncs the index from di
 | `GET /api/search?q=` | free text + inline `#tags`; per item up to 3 passages with their section |
 | `GET /api/items/<key>` | details: CSL fields, abstract, notes (raw + HTML), cover, files |
 | `GET /api/items/<key>/content` | `content.md` as sanitized HTML + outline |
-| `POST /api/items/<key>/{status,tags,notes}` | the only writes; each returns the new details |
+| `POST /api/items/<key>/{status,tags,notes}` | edits; each returns the new details |
+| `POST /api/capture` | the browser button: `{url, html?, pdf?, tags?}` (`html` = the rendered page, `pdf` = base64) → `{result, item}`; `result` is what `stacks add` prints |
+| `POST /api/items/<key>/pdf` | `{pdf, source?, force?}`: store a PDF in an item; 409 if its first pages do not show the item's title (unless `force`) |
+| `POST /api/items/<key>/remove` | move the item to the trash (the popup's undo) |
+| `GET /api/waiting` | papers with no stored file, each with the address to get the PDF from |
 | `GET /files/<key>/<path>` | a file in the item folder (images, the original) |
 
 - **Home** is driven by tags: `status/reading`, `status/to-read`, and collections = tags under
@@ -190,7 +266,8 @@ worker threads, each with its own `Library` handle; each syncs the index from di
   `application/json` posts (so other sites cannot forge them without a CORS preflight, which is
   not answered); file paths are confined to the item folder; saved HTML and SVG are served with
   `Content-Security-Policy: sandbox`.
-- Not in the UI (CLI only): adding items, editing metadata, choosing the cover.
+- Not in the UI (CLI only): editing metadata, choosing the cover. Items are added by the
+  browser button through the API; the page itself has no add or drop control yet.
 
 ## CLI surface
 
@@ -200,7 +277,7 @@ Output is JSON, except `read`, `note`, `path`, `export` and `guide`, which print
 stacks init [path]
 stacks add <doi|arxiv|url|file> [--tag t]... [--wait [--timeout s]] [--no-convert] [--key k] [--file f]
 stacks attach <key> <file|url> [--label l] [--primary] [--wait]
-stacks search [query] [--tag t] [--not-tag t] [--kind k] [--year 2020..2024] [--status s] [--needs-review] [--no-cover] [--raw] [--limit n]
+stacks search [query] [--tag t] [--not-tag t] [--kind k] [--year 2020..2024] [--status s] [--needs-review] [--no-cover] [--waiting] [--raw] [--limit n]
 stacks list   (search with no query)
 stacks show <key>                         # metadata, tags, files, conversion status, outline w/ token counts
 stacks read <key> [--section 3.2|#5|Heading]... [--heading text] [--range a..b] [--lines a..b] [--frontmatter]
@@ -214,6 +291,7 @@ stacks export [keys...] [--tag t] [--kind k] [--format bibtex|csl-json] [-o file
 stacks jobs / stacks worker [--exit-when-idle] / stacks reconvert <keys|--all|--failed> [--wait]
 stacks reindex / stacks doctor / stacks guide
 stacks serve [--bind addr]                # web UI; default [web] bind = 127.0.0.1:7878
+stacks extension [--dir d] [--browser b] [--no-open]   # write the Chrome button to a folder, open chrome://extensions
 ```
 
 Agent docs: ship `AGENTS.md` / a Claude Code skill describing common workflows (add → wait → read outline → read sections → write notes → tag).
@@ -226,6 +304,7 @@ One crate, `stacks` (library + binary):
 - `convert` (converter runner, arXiv HTML cleanup, image localization), `worker` (queue, lock, wait).
 - `ops` (show/read/tag/note/set/rename/rm/reconvert/reindex/doctor), `export` (BibTeX, CSL-JSON), `main.rs` (clap CLI).
 - `converters/` — adapter scripts for MinerU and Defuddle.
+- `extension/` — the Chrome button: `background.js` (the save), `popup.*` (the result, status, tags, waiting list), `api.js` (talking to `stacks serve`). `src/extension.rs` embeds these files and installs them (`stacks extension`).
 
 ## Milestones
 
@@ -236,7 +315,7 @@ One crate, `stacks` (library + binary):
 5. **M4 web items** — `monolith` snapshot, Defuddle adapter, saved-HTML ingest for login-walled pages.
 6. **M5 output** — `export` BibTeX/CSL-JSON, `rename`, agent skill/AGENTS.md.
 
-Later: MCP server, clipper ingest endpoint and clipper fork, embeddings/semantic search, VLM figure descriptions, Zotero/BibTeX import.
+Later: MCP server, PDF drop on the web page, DOI field for guessed items, embeddings/semantic search, VLM figure descriptions, Zotero/BibTeX import.
 
 ## Implementation status (2026-11-15)
 

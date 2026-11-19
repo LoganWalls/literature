@@ -39,6 +39,8 @@ pub struct AddResult {
     pub status: AddStatus,
     pub title: String,
     pub needs_review: bool,
+    /// The item has no stored file yet: a paper still waiting for its PDF.
+    pub waiting: bool,
     pub conversion: Conversion,
     pub notes: Vec<String>,
 }
@@ -50,10 +52,22 @@ impl AddResult {
             status,
             title: m.title.clone(),
             needs_review: m.stacks.needs_review,
+            waiting: m.stacks.files.is_empty(),
             conversion: m.stacks.conversion.clone(),
             notes,
         }
     }
+}
+
+/// What the browser button sends: the address of a tab, and what the tab shows.
+#[derive(Debug, Default)]
+pub struct Capture {
+    pub url: String,
+    /// The page as the browser rendered it, so login-walled pages keep their content.
+    pub html: Option<String>,
+    /// The PDF shown in the tab, downloaded by the browser with the user's logins.
+    pub pdf: Option<Vec<u8>>,
+    pub tags: Vec<String>,
 }
 
 /// A file about to be stored in an item.
@@ -79,14 +93,33 @@ pub fn validate_tag(t: &str) -> Result<String> {
     Ok(t.into())
 }
 
-pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
+/// Validated tags without repeats.
+fn clean_tags(given: &[String]) -> Result<Vec<String>> {
     let mut tags: Vec<String> = Vec::new();
-    for t in &opts.tags {
+    for t in given {
         let t = validate_tag(t)?;
         if !tags.contains(&t) {
             tags.push(t);
         }
     }
+    Ok(tags)
+}
+
+/// The item an input names by identifier, if the index already has it.
+fn known(lib: &Library, parsed: &Input) -> Result<Option<String>> {
+    match parsed {
+        Input::Doi(d) => lib.index.find("doi", d),
+        Input::Arxiv { id, .. } => lib.index.find("arxiv", id),
+        Input::Url(u) => Ok(ident::normalize_url(u)
+            .map(|u| lib.index.find("url", &u))
+            .transpose()?
+            .flatten()),
+        Input::File(_) => Ok(None),
+    }
+}
+
+pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
+    let tags = clean_tags(&opts.tags)?;
     if let Some(k) = &opts.key {
         citekey::validate(k)?;
         if lib.dir(k).exists() {
@@ -109,16 +142,7 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
 
     // Already in the library? Answer without touching the network.
     if user_file.is_none() {
-        let known = match &parsed {
-            Input::Doi(d) => lib.index.find("doi", d)?,
-            Input::Arxiv { id, .. } => lib.index.find("arxiv", id)?,
-            Input::Url(u) => ident::normalize_url(u)
-                .map(|u| lib.index.find("url", &u))
-                .transpose()?
-                .flatten(),
-            Input::File(_) => None,
-        };
-        if let Some(key) = known {
+        if let Some(key) = known(lib, &parsed)? {
             return exists(lib, &key, "already in library".into());
         }
     }
@@ -159,7 +183,110 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
         }
         original = Some(f);
     }
+    let keep_file = opts.file.is_some() || matches!(parsed, Input::File(_));
+    finish(lib, &http, input, res, original, keep_file, tags, opts)
+}
 
+/// `add` for the browser button. The browser has already loaded the page or PDF, so nothing
+/// the user can see is fetched again: a web page is stored as the browser rendered it, a
+/// paper's details are read from its page, and a PDF is identified like a local file.
+pub fn capture(lib: &Library, c: Capture) -> Result<AddResult> {
+    let tags = clean_tags(&c.tags)?;
+    let url = c.url.trim();
+    if !is_http(url) {
+        return Err(err!(
+            InvalidInput,
+            "can only save http(s) pages, not '{url}'"
+        ));
+    }
+    if c.pdf.as_deref().is_some_and(|p| !is_pdf(p)) {
+        return Err(err!(InvalidInput, "the file sent for {url} is not a PDF"));
+    }
+    let parsed = ident::detect(url).unwrap_or_else(|| Input::Url(url.into()));
+    if c.pdf.is_none() {
+        if let Some(key) = known(lib, &parsed)? {
+            return exists(lib, &key, "already in library".into());
+        }
+    }
+    let http = Http::new(&lib.config)?;
+    let mut notes = Vec::new();
+    let pdf = c.pdf.map(|bytes| Original {
+        bytes,
+        ext: "pdf",
+        source: Some(url.into()),
+        label: None,
+    });
+    let (mut res, original) = match (parsed, c.html, pdf) {
+        (Input::Arxiv { id, version }, _, pdf) => {
+            (remote::resolve_arxiv(&http, &id, version.as_deref())?, pdf)
+        }
+        (Input::Doi(d), _, pdf) => (remote::resolve_doi(&http, &d)?, pdf),
+        (_, Some(html), pdf) => {
+            let res = page::resolve_html(&http, &html, Some(url))?;
+            if res.meta.stacks.kind == Kind::Paper {
+                (res, pdf)
+            } else {
+                if pdf.is_some() {
+                    notes.push("ignored the PDF sent with a page that is not a paper".into());
+                }
+                let o = fetched_html(lib, html.into_bytes(), url, &mut notes);
+                (res, Some(o))
+            }
+        }
+        (_, None, Some(pdf)) => (resolve_pdf_bytes(lib, &http, &pdf.bytes, url)?, Some(pdf)),
+        (_, None, None) => fetch_url(lib, &http, url, &mut notes)?,
+    };
+    notes.append(&mut res.notes);
+    res.notes = notes;
+    finish(
+        lib,
+        &http,
+        url,
+        res,
+        original,
+        false,
+        tags,
+        &AddOptions::default(),
+    )
+}
+
+/// Identify PDF bytes. They are written to a file named after the address they came from,
+/// since the last resort for a title is the file name.
+fn resolve_pdf_bytes(lib: &Library, http: &Http, bytes: &[u8], url: &str) -> Result<Resolved> {
+    let dir = lib.state("tmp").join(format!(
+        "dl-{}-{}",
+        std::process::id(),
+        short(&sha256(bytes))
+    ));
+    let last = url.split(['?', '#']).next().unwrap_or("");
+    let last = last.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let stem = safe_file_name(last.trim_end_matches(".pdf"));
+    let name = if stem.is_empty() {
+        "document".into()
+    } else {
+        stem
+    };
+    let tmp = dir.join(format!("{name}.pdf"));
+    atomic_write(&tmp, bytes)?;
+    let res = remote::resolve_pdf(http, &tmp);
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+/// Match what was resolved against the library, then store the file in the matching item or
+/// create a new one. `keep_file`: the original is a file the user chose, so it is stored even
+/// when the web item already exists.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    lib: &Library,
+    http: &Http,
+    input: &str,
+    mut res: Resolved,
+    mut original: Option<Original>,
+    keep_file: bool,
+    tags: Vec<String>,
+    opts: &AddOptions,
+) -> Result<AddResult> {
     // Dedup: papers by DOI / arXiv id / title, web items by URL.
     let m = &res.meta;
     let mut existing = None;
@@ -181,8 +308,7 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
     }
     if let Some(key) = existing {
         // Re-adding a URL doesn't pile up snapshots; a user-supplied file is kept.
-        if m.stacks.kind != Kind::Paper && opts.file.is_none() && !matches!(parsed, Input::File(_))
-        {
+        if m.stacks.kind != Kind::Paper && !keep_file {
             let note =
                 format!("already in library; `stacks attach {key} <url>` stores a fresh snapshot");
             return exists(lib, &key, note);
@@ -196,7 +322,8 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
     }
 
     if original.is_none() && res.meta.stacks.kind == Kind::Paper {
-        original = download_pdf(&http, &res.pdf_urls, &mut res.notes);
+        let page = Some(input).filter(|u| is_http(u));
+        original = download_pdf(http, &res.pdf_urls, page, &mut res.notes);
         if original.is_none() {
             res.notes.push(
                 "no open-access PDF found; attach one later with `stacks attach <key> <file>`"
@@ -205,7 +332,7 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
         }
     }
     let source = res.meta.stacks.arxiv.as_deref().and_then(|ax| {
-        let s = remote::fetch_arxiv_html(&http, ax, res.arxiv_version.as_deref());
+        let s = remote::fetch_arxiv_html(http, ax, res.arxiv_version.as_deref());
         if s.is_none() {
             res.notes
                 .push("no arXiv HTML rendering available; will convert the PDF".into());
@@ -289,12 +416,7 @@ fn fetch_url(
 ) -> Result<(Resolved, Option<Original>)> {
     let resp = http.get(url, "*/*")?;
     if is_pdf(&resp.body) {
-        let tmp = lib
-            .state("tmp")
-            .join(format!("dl-{}.pdf", std::process::id()));
-        atomic_write(&tmp, &resp.body)?;
-        let res = remote::resolve_pdf(http, &tmp);
-        let _ = std::fs::remove_file(&tmp);
+        let res = resolve_pdf_bytes(lib, http, &resp.body, &resp.url);
         let original = Original {
             bytes: resp.body,
             ext: "pdf",
@@ -394,14 +516,16 @@ fn fetched_html(lib: &Library, body: Vec<u8>, url: &str, notes: &mut Vec<String>
     }
 }
 
-/// The first candidate URL that really serves a PDF.
+/// The first candidate URL that really serves a PDF. The candidates come from the paper's page
+/// (`page`, when it was added by address) and from lookup services, not from the user.
 fn download_pdf(
     http: &Http,
     urls: &[(String, String)],
+    page: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Option<Original> {
     for (url, label) in urls {
-        match http.get(url, "application/pdf") {
+        match http.get_found(url, "application/pdf", page) {
             Ok(r) if is_pdf(&r.body) => {
                 return Some(Original {
                     bytes: r.body,
@@ -585,7 +709,57 @@ pub fn attach(
             "'{what}' is neither an existing file nor a URL"
         ));
     };
-    // Load (again) only now: the download may take a while and the worker may have written.
+    attach_original(lib, key, o, label, primary, notes)
+}
+
+/// `attach` for a PDF the browser downloaded. With `check_title`, a PDF whose first pages do
+/// not show the item's title is refused: the browser button guesses which link is the PDF.
+pub fn attach_pdf(
+    lib: &Library,
+    key: &str,
+    bytes: Vec<u8>,
+    source: Option<String>,
+    check_title: bool,
+) -> Result<AttachResult> {
+    let meta = lib.load(key)?;
+    if !is_pdf(&bytes) {
+        return Err(err!(InvalidInput, "the file sent for {key} is not a PDF"));
+    }
+    if check_title {
+        let tmp = lib.state("tmp").join(format!(
+            "check-{}-{}.pdf",
+            std::process::id(),
+            short(&sha256(&bytes))
+        ));
+        atomic_write(&tmp, &bytes)?;
+        let shows_title = remote::pdf_has_title(&tmp, &meta.title);
+        let _ = std::fs::remove_file(&tmp);
+        if shows_title == Some(false) {
+            return Err(err!(
+                Conflict,
+                "this PDF does not look like '{}': its first pages do not show that title",
+                meta.title
+            ));
+        }
+    }
+    let o = Original {
+        bytes,
+        ext: "pdf",
+        source,
+        label: None,
+    };
+    attach_original(lib, key, o, None, false, Vec::new())
+}
+
+fn attach_original(
+    lib: &Library,
+    key: &str,
+    o: Original,
+    label: Option<String>,
+    primary: bool,
+    notes: Vec<String>,
+) -> Result<AttachResult> {
+    // Load only now: a download may have taken a while and the worker may have written.
     let mut meta = lib.load(key)?;
     let result = |meta: &Meta, path: String, role, unchanged, notes| AttachResult {
         key: key.into(),

@@ -21,6 +21,7 @@ pub mod config;
 pub mod convert;
 pub mod error;
 pub mod export;
+pub mod extension;
 pub mod ident;
 pub mod index;
 pub mod ingest;
