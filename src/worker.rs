@@ -40,23 +40,14 @@ pub fn is_running(lib: &Library) -> bool {
     matches!(try_lock(lib), Ok(None))
 }
 
-/// Convert queued items. With `exit_when_idle`, return once the queue is empty.
-/// Returns the number of items processed.
-pub fn run(lib: &Library, exit_when_idle: bool) -> Result<usize> {
+/// Convert queued items until the queue is empty. Returns the number of items processed.
+pub fn run(lib: &Library) -> Result<usize> {
     let mut lock = lock(lib)?.ok_or_else(|| err!(Conflict, "another worker is already running"))?;
     lib.sync()?;
     // We hold the lock, so anything still marked running was interrupted.
     for key in lib.index.with_status("running")? {
         log(&format!("{key}: requeueing interrupted conversion"));
-        set_status(
-            lib,
-            &key,
-            Status::Running,
-            Conversion {
-                status: Status::Pending,
-                ..Conversion::default()
-            },
-        );
+        record(lib, &key, |c| c.status = Status::Pending);
     }
     let mut processed = 0;
     loop {
@@ -64,19 +55,17 @@ pub fn run(lib: &Library, exit_when_idle: bool) -> Result<usize> {
         if let Some(key) = lib.index.with_status("pending")?.into_iter().next() {
             process(lib, &key);
             processed += 1;
-        } else if !exit_when_idle {
-            std::thread::sleep(Duration::from_secs(2));
-        } else {
-            // Release the lock, then look once more: an item queued while we held the lock
-            // would otherwise be stranded (its `add` saw a worker running and didn't start one).
-            drop(lock);
-            if lib.index.with_status("pending")?.is_empty() {
-                break;
-            }
-            match self::lock(lib)? {
-                Some(l) => lock = l,
-                None => break, // another worker took over
-            }
+            continue;
+        }
+        // Release the lock, then look once more: an item queued while we held the lock
+        // would otherwise be stranded (its `add` saw a worker running and didn't start one).
+        drop(lock);
+        if lib.index.with_status("pending")?.is_empty() {
+            break;
+        }
+        match self::lock(lib)? {
+            Some(l) => lock = l,
+            None => break, // another worker took over
         }
     }
     Ok(processed)
@@ -112,22 +101,17 @@ fn process(lib: &Library, key: &str) {
             crate::util::first_line(e)
         )),
     }
-    set_status(lib, key, Status::Running, result);
+    record(lib, key, |c| *c = result);
 }
 
-/// Replace the conversion record if the item is still in state `expect` (a reconvert
-/// requested meanwhile leaves the item pending, so it is converted again).
-fn set_status(lib: &Library, key: &str, expect: Status, conversion: Conversion) {
+/// Change the conversion record of an item that is still `running`. A reconvert requested
+/// meanwhile leaves the item pending, so it is converted again.
+fn record(lib: &Library, key: &str, change: impl FnOnce(&mut Conversion)) {
     let update = |mut m: Meta| {
-        if m.stacks.conversion.status != expect {
+        if m.stacks.conversion.status != Status::Running {
             return Ok(());
         }
-        // Keep the previous successful conversion's details while requeued.
-        if conversion.status == Status::Pending {
-            m.stacks.conversion.status = Status::Pending;
-        } else {
-            m.stacks.conversion = conversion;
-        }
+        change(&mut m.stacks.conversion);
         lib.save(&m)
     };
     if let Err(e) = lib.load(key).and_then(update) {
@@ -138,7 +122,7 @@ fn set_status(lib: &Library, key: &str, expect: Status, conversion: Conversion) 
     }
 }
 
-/// Start a detached worker (`<exe> --library <root> worker --exit-when-idle`) unless one is
+/// Start a detached worker (`<exe> --library <root> worker`) unless one is
 /// running. Its output goes to `.stacks/logs/worker.log`.
 pub fn spawn(lib: &Library, exe: &Path) -> Result<()> {
     if is_running(lib) {
@@ -151,7 +135,7 @@ pub fn spawn(lib: &Library, exe: &Path) -> Result<()> {
     let mut cmd = Command::new(exe);
     cmd.arg("--library")
         .arg(&lib.root)
-        .args(["worker", "--exit-when-idle"])
+        .arg("worker")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

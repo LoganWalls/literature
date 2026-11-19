@@ -8,10 +8,10 @@ use crate::ident;
 use crate::index::{Hit, Query};
 use crate::ingest::{self, Capture};
 use crate::library::{Library, CONTENT, NOTES};
-use crate::meta::{strip_tags, Conversion, Meta, Name, Status};
-use crate::ops;
+use crate::meta::{Conversion, Status};
+use crate::ops::{self, STATUSES};
 use crate::outline::{self, body_start};
-use crate::util::collapse_ws;
+use crate::util::{collapse_ws, percent_decode};
 use regex::Regex;
 use serde_json::{json, Value as Json};
 use std::borrow::Cow;
@@ -22,38 +22,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-/// (name, content type, contents). Set STACKS_WEB_DIR to serve them from a folder instead.
-const ASSETS: [(&str, &str, &str); 4] = [
-    (
-        "index.html",
-        "text/html; charset=utf-8",
-        include_str!("../assets/web/index.html"),
-    ),
-    (
-        "app.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../assets/web/app.js"),
-    ),
-    (
-        "style.css",
-        "text/css; charset=utf-8",
-        include_str!("../assets/web/style.css"),
-    ),
-    (
-        "favicon.svg",
-        "image/svg+xml",
-        include_str!("../assets/web/favicon.svg"),
-    ),
-];
-
-const STATUSES: [&str; 3] = ["to-read", "reading", "read"];
 const THREADS: usize = 4;
 /// Marks around matched terms in passages; the page turns them into `<mark>`.
 const MARK: (&str, &str) = ("\u{e000}", "\u{e001}");
 const MAX_RESULTS: usize = 40;
-/// Largest JSON body: ordinary writes, and ones that carry a page or a PDF (base64).
-const BODY_MAX: u64 = 8 << 20;
-const UPLOAD_MAX: u64 = 256 << 20;
+/// Largest JSON body; ones that carry a page or a PDF (base64) are the big ones.
+const BODY_MAX: u64 = 256 << 20;
 
 enum Reply {
     Data {
@@ -121,11 +95,12 @@ const PAGE_POLICY: &str = "default-src 'self'; \
 
 /// Headers on every reply: other sites may not embed anything served here (in a frame, or as
 /// an image or script to probe what the library holds), and links out do not say where the
-/// reader came from.
+/// reader came from. Nothing is cached, so a reconverted item shows at once.
 fn shielded<R: std::io::Read>(resp: Response<R>, ctype: &str, policy: Option<&str>) -> Response<R> {
     let header = |k: &str, v: &str| Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header");
     let resp = resp
         .with_header(header("Content-Type", ctype))
+        .with_header(header("Cache-Control", "no-cache"))
         .with_header(header("X-Content-Type-Options", "nosniff"))
         .with_header(header("X-Frame-Options", "SAMEORIGIN"))
         .with_header(header("Cross-Origin-Resource-Policy", "same-origin"))
@@ -137,24 +112,21 @@ fn shielded<R: std::io::Read>(resp: Response<R>, ctype: &str, policy: Option<&st
 }
 
 fn respond(req: Request, reply: Result<Reply>) {
-    let header = |k: &str, v: &str| Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header");
     let _ = match reply {
-        Ok(Reply::Data { ctype, body }) => req.respond(
-            shielded(Response::from_data(body), ctype, Some(PAGE_POLICY))
-                .with_header(header("Cache-Control", "no-cache")),
-        ),
+        Ok(Reply::Data { ctype, body }) => req.respond(shielded(
+            Response::from_data(body),
+            ctype,
+            Some(PAGE_POLICY),
+        )),
         Ok(Reply::File {
             file,
             ctype,
             sandbox,
-        }) => req.respond(
-            shielded(
-                Response::from_file(file),
-                ctype,
-                sandbox.then_some("sandbox"),
-            )
-            .with_header(header("Cache-Control", "private, max-age=300")),
-        ),
+        }) => req.respond(shielded(
+            Response::from_file(file),
+            ctype,
+            sandbox.then_some("sandbox"),
+        )),
         Err(e) => {
             let status = match e.code {
                 Code::InvalidInput => 400,
@@ -165,8 +137,12 @@ fn respond(req: Request, reply: Result<Reply>) {
             };
             let body = json!({ "error": e }).to_string();
             req.respond(
-                shielded(Response::from_data(body), "application/json", None)
-                    .with_status_code(status),
+                shielded(
+                    Response::from_data(body),
+                    "application/json",
+                    Some(PAGE_POLICY),
+                )
+                .with_status_code(status),
             )
         }
     };
@@ -229,7 +205,7 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
     let segs: Vec<String> = path
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| decode(s, false))
+        .map(|s| String::from_utf8_lossy(&percent_decode(s)).into_owned())
         .collect();
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let data = |v: Json| {
@@ -240,7 +216,6 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
     };
     match (req.method().clone(), segs.as_slice()) {
         (Method::Get, []) => asset("index.html"),
-        (Method::Get, ["favicon.ico"]) => asset("favicon.svg"),
         (Method::Get, [name]) => asset(name),
         (Method::Get, ["api", "home"]) => data(home(lib)?),
         (Method::Get, ["api", "search"]) => data(search(lib, &param(query, "q"))?),
@@ -251,17 +226,12 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
             param(query, "year").parse().ok(),
         )?),
         (Method::Get, ["api", "waiting"]) => data(waiting(lib)?),
-        (Method::Post, ["api", "capture"]) => data(capture(lib, &read_json(req, UPLOAD_MAX)?)?),
+        (Method::Post, ["api", "capture"]) => data(capture(lib, &read_json(req)?)?),
         (Method::Get, ["api", "items", key]) => data(detail(lib, item_key(lib, key)?)?),
         (Method::Get, ["api", "items", key, "content"]) => data(content(lib, item_key(lib, key)?)?),
         (Method::Post, ["api", "items", key, action]) => {
             let key = item_key(lib, key)?;
-            let limit = if *action == "pdf" {
-                UPLOAD_MAX
-            } else {
-                BODY_MAX
-            };
-            let body = read_json(req, limit)?;
+            let body = read_json(req)?;
             match *action {
                 "status" => set_status(lib, key, body["status"].as_str())?,
                 "tags" => {
@@ -298,11 +268,22 @@ fn handle(lib: &Library, req: &mut Request) -> Result<Reply> {
     }
 }
 
+const INDEX_HTML: &str = include_str!("../assets/web/index.html");
+const APP_JS: &str = include_str!("../assets/web/app.js");
+
+/// The page's own files, embedded in the binary. Set STACKS_WEB_DIR to serve them from a
+/// folder instead (while working on them).
 fn asset(name: &str) -> Result<Reply> {
-    let (_, ctype, text) = ASSETS
-        .iter()
-        .find(|a| a.0 == name)
-        .ok_or_else(|| err!(NotFound, "no such page: /{name}"))?;
+    let (ctype, text) = match name {
+        "index.html" => ("text/html; charset=utf-8", INDEX_HTML),
+        "app.js" => ("text/javascript; charset=utf-8", APP_JS),
+        "style.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../assets/web/style.css"),
+        ),
+        "favicon.svg" => ("image/svg+xml", include_str!("../assets/web/favicon.svg")),
+        _ => return Err(err!(NotFound, "no such page: /{name}")),
+    };
     let body = std::env::var_os("STACKS_WEB_DIR")
         .and_then(|dir| std::fs::read(Path::new(&dir).join(name)).ok())
         .unwrap_or_else(|| text.as_bytes().to_vec());
@@ -311,7 +292,7 @@ fn asset(name: &str) -> Result<Reply> {
 
 /// A request body as JSON. Requiring the JSON content type keeps other sites' pages from
 /// posting here: browsers only send it cross-origin after a preflight, which gets a 404.
-fn read_json(req: &mut Request, limit: u64) -> Result<Json> {
+fn read_json(req: &mut Request) -> Result<Json> {
     let is_json = req
         .headers()
         .iter()
@@ -323,9 +304,13 @@ fn read_json(req: &mut Request, limit: u64) -> Result<Json> {
         ));
     }
     let mut body = Vec::new();
-    req.as_reader().take(limit + 1).read_to_end(&mut body)?;
-    if body.len() as u64 > limit {
-        return Err(err!(InvalidInput, "request body over {} MB", limit >> 20));
+    req.as_reader().take(BODY_MAX + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > BODY_MAX {
+        return Err(err!(
+            InvalidInput,
+            "request body over {} MB",
+            BODY_MAX >> 20
+        ));
     }
     serde_json::from_slice(&body).map_err(|e| err!(InvalidInput, "bad JSON body: {e}"))
 }
@@ -386,6 +371,7 @@ fn capture(lib: &Library, body: &Json) -> Result<Json> {
 fn waiting(lib: &Library) -> Result<Json> {
     let hits = lib.index.search(&Query {
         waiting: true,
+        kind: Some("paper".into()),
         ..Query::default()
     })?;
     let items: Vec<Json> = (hits.iter())
@@ -412,17 +398,11 @@ fn item_key<'a>(lib: &Library, key: &'a str) -> Result<&'a str> {
 // ---------------------------------------------------------------------------------------------
 // Home and search
 
-fn reading_status(tags: &[String]) -> Option<&str> {
-    let s = tags.iter().find_map(|t| t.strip_prefix("status/"))?;
-    STATUSES.contains(&s).then_some(s)
-}
-
 fn card(h: &Hit) -> Json {
     json!({
         "key": h.key, "title": h.title, "authors": h.authors, "year": h.year, "kind": h.kind,
         "venue": h.venue, "lede": h.lede,
         "cover": h.cover.as_deref().map(|p| file_url(&h.key, p)),
-        "status": reading_status(&h.tags),
         "converting": matches!(h.status.as_str(), "pending" | "running"),
     })
 }
@@ -500,7 +480,7 @@ fn search(lib: &Library, q: &str) -> Result<Json> {
     words.retain(|w| !w.is_empty());
     let all = q.split_whitespace().any(|t| t == "*");
     if words.is_empty() && tags.is_empty() && !all {
-        return Ok(json!({ "query": q, "tags": tags, "count": 0, "items": [] }));
+        return Ok(json!({ "count": 0, "items": [] }));
     }
     let typing = !q.ends_with(char::is_whitespace) && !q.trim_end().ends_with(['"', '*']);
     let last_is_word = q
@@ -513,9 +493,10 @@ fn search(lib: &Library, q: &str) -> Result<Json> {
     }
     let hits = lib.index.search(&Query {
         text: (!text.is_empty()).then_some(text),
-        tags: tags.clone(),
+        tags,
         marks: Some((MARK.0.into(), MARK.1.into())),
-        limit: if words.is_empty() { 500 } else { MAX_RESULTS },
+        // Browsing (no words) lists every match; a text search the best few.
+        limit: if words.is_empty() { 0 } else { MAX_RESULTS },
         ..Query::default()
     })?;
     let terms = (!words.is_empty()).then(|| {
@@ -533,7 +514,7 @@ fn search(lib: &Library, q: &str) -> Result<Json> {
             c
         })
         .collect();
-    Ok(json!({ "query": q, "tags": tags, "count": items.len(), "items": items }))
+    Ok(json!({ "count": items.len(), "items": items }))
 }
 
 fn mark(text: &str, terms: &Regex) -> String {
@@ -554,9 +535,7 @@ fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Js
             "text": mark(&excerpt(text, at, len), terms),
         })
     };
-    let abstract_ = (lib.load(&hit.key).ok())
-        .and_then(|m| m.abstract_)
-        .map(|a| strip_tags(&a));
+    let abstract_ = lib.load(&hit.key).ok().and_then(|m| m.abstract_);
     for (label, text) in [
         ("Abstract", abstract_),
         ("Your notes", lib.read(&hit.key, NOTES)),
@@ -589,11 +568,13 @@ fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Js
         let room = MAX.saturating_sub(out.len()).max(1);
         let mut picked: Vec<usize> = Vec::new();
         for (_, i) in ranked {
-            let (at, _, _) = found[i];
             if picked.len() >= room {
                 break;
             }
-            if picked.iter().all(|&p| found[p].0.abs_diff(at) > 600) {
+            if picked
+                .iter()
+                .all(|&p| found[p].0.abs_diff(found[i].0) > 600)
+            {
                 picked.push(i);
             }
         }
@@ -601,8 +582,8 @@ fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Js
         for i in picked {
             let (at, len, _) = found[i];
             let sec = sections.iter().rev().find(|s| s.span.start <= at);
-            let label = sec.map_or("Text", |s| s.heading.as_str()).to_string();
-            out.push(around(&label, sec.map(|s| s.ord), &text, at, len));
+            let label = sec.map_or("Text", |s| s.heading.as_str());
+            out.push(around(label, sec.map(|s| s.ord), &text, at, len));
         }
     }
     if out.is_empty() {
@@ -645,59 +626,13 @@ fn excerpt(text: &str, at: usize, len: usize) -> String {
 // ---------------------------------------------------------------------------------------------
 // Items
 
+/// The item's details as `stacks show` gives them, plus its notes (as written and as HTML).
 fn detail(lib: &Library, key: &str) -> Result<Json> {
-    let m: Meta = lib.load(key)?;
-    let text = lib.read(key, CONTENT);
+    let mut v = json!(ops::show(lib, key)?);
     let notes = lib.read(key, NOTES).unwrap_or_default();
-    let figures = text.as_deref().map(outline::figures).unwrap_or_default();
-    let cover = (m.stacks.cover.clone())
-        .or_else(|| figures.first().map(|f| f.path.clone()))
-        .map(|path| {
-            let caption = figures.iter().find(|f| f.path == path).and_then(|f| f.caption.clone());
-            json!({ "src": file_url(key, &path), "caption": caption, "chosen": m.stacks.cover.is_some() })
-        });
-    let original = m.primary().map(|f| {
-        let label = if f.path.ends_with(".pdf") {
-            "PDF"
-        } else {
-            "saved page"
-        };
-        json!({ "url": file_url(key, &f.path), "label": label })
-    });
-    let files: Vec<Json> = (m.stacks.files.iter())
-        .map(|f| json!({ "path": f.path, "role": f.role, "label": f.label, "url": file_url(key, &f.path) }))
-        .collect();
-    Ok(json!({
-        "key": key,
-        "title": m.title,
-        "authors": m.author.iter().map(Name::display).collect::<Vec<_>>(),
-        "authors_short": m.authors_short(),
-        "year": m.year(),
-        "date": m.issued.as_ref().map(|d| d.iso()),
-        "kind": m.stacks.kind,
-        "type": m.csl_type,
-        "venue": m.container_title,
-        "volume": m.csl_str("volume"),
-        "issue": m.csl_str("issue"),
-        "pages": m.csl_str("page"),
-        "publisher": m.csl_str("publisher"),
-        "doi": m.doi,
-        "arxiv": m.stacks.arxiv,
-        "url": m.url,
-        "abstract": m.abstract_.as_deref().map(strip_tags),
-        "tags": m.stacks.tags,
-        "status": reading_status(&m.stacks.tags),
-        "notes": notes,
-        "notes_html": render(&notes, key, false),
-        "cover": cover,
-        "original": original,
-        "files": files,
-        "conversion": { "status": m.stacks.conversion.status, "error": m.stacks.conversion.error },
-        "has_content": text.is_some(),
-        "added": m.stacks.added,
-        "needs_review": m.stacks.needs_review,
-        "waiting": m.stacks.files.is_empty(),
-    }))
+    v["notes_html"] = render(&notes, key, false).into();
+    v["notes"] = notes.into();
+    Ok(v)
 }
 
 /// A reference from a paper's reference list: its DOI and arXiv id, if the text gives them,
@@ -727,7 +662,6 @@ fn content(lib: &Library, key: &str) -> Result<Json> {
         )
     })?;
     Ok(json!({
-        "key": key,
         "title": m.title,
         "html": render(&text[body_start(&text)..], key, true),
         "outline": outline::outline(&text),
@@ -779,16 +713,13 @@ fn item_attrs(
 }
 
 /// Markdown (content.md, notes.md) to sanitized HTML. Converted web pages are untrusted, so
-/// scripts and event handlers are removed. With `ids`, headings get `id="s<N>"`, N being the
-/// outline ordinal. Math is left as TeX in `span.math` for the page to typeset.
+/// scripts and event handlers are removed, and only the classes the page styles markdown
+/// with are kept. With `ids`, headings get `id="s<N>"`, N being the outline ordinal. Math is
+/// left as TeX in `span.math` for the page to typeset.
 fn render(markdown: &str, key: &str, ids: bool) -> String {
-    use pulldown_cmark::{html, Event, Options, Parser, Tag};
-    let opts = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_MATH;
+    use pulldown_cmark::{html, Event, Tag};
     let mut n = 0;
-    let events = Parser::new_ext(markdown, opts).map(|ev| match ev {
+    let events = outline::markdown(markdown).map(|ev| match ev {
         Event::Start(Tag::Heading {
             level,
             classes,
@@ -808,7 +739,10 @@ fn render(markdown: &str, key: &str, ids: bool) -> String {
     let mut out = String::new();
     html::push_html(&mut out, events);
     ammonia::Builder::default()
-        .add_generic_attributes(["id", "class"])
+        .add_generic_attributes(["id"])
+        .add_allowed_classes("span", ["math", "math-inline", "math-display"])
+        .add_allowed_classes("div", ["footnote-definition"])
+        .add_allowed_classes("sup", ["footnote-definition-label", "footnote-reference"])
         .attribute_filter(item_attrs(format!("/files/{}/", encode(key))))
         .clean(&out)
         .to_string()
@@ -863,33 +797,13 @@ fn encode(seg: &str) -> String {
     out
 }
 
-/// Percent-decode; in a query string `+` is a space.
-fn decode(s: &str, query: bool) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = (b.get(i + 1..i + 3))
-            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
-        match (b[i], hex) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 2;
-            }
-            (b'+', _) if query => out.push(b' '),
-            (c, _) => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
+/// A query string parameter; `+` is a space.
 fn param(query: &str, name: &str) -> String {
     query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
         .find(|(k, _)| *k == name)
-        .map(|(_, v)| decode(v, true))
+        .map(|(_, v)| String::from_utf8_lossy(&percent_decode(&v.replace('+', " "))).into_owned())
         .unwrap_or_default()
 }
 
@@ -924,7 +838,7 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(decode("a%20b+c%2", false), "a b+c%2");
+        assert_eq!(percent_decode("a%20b+c%2%+5"), b"a b+c%2%+5");
         assert_eq!(param("x=1&q=loss+aver%23", "q"), "loss aver#");
         assert_eq!(
             file_url("k", "images/fig 1.png"),
@@ -942,19 +856,22 @@ mod tests {
         assert!(html.contains(r#"<h1 id="s1">T</h1>"#), "{html}");
         assert!(html.contains(r#"<h2 id="s2">U</h2>"#), "{html}");
         assert!(html.contains(r#"src="/files/key/images/a.png""#), "{html}");
-        assert!(html.contains("math-inline"), "{html}");
+        assert!(html.contains(r#"class="math math-inline""#), "{html}");
         assert!(!html.contains("script"), "{html}");
     }
 
-    /// Ids from the text cannot collide with ids the page uses; links to them still work.
+    /// Ids and classes from the text cannot be ones the page uses; links to the ids still work.
     #[test]
     fn content_ids() {
         let html = render(
-            "# T\n\n<div id=\"detail\">x</div>\n\n[a](#detail) [b](#s1) [c](#/?q=x) note[^1]\n\n[^1]: n\n",
+            "# T\n\n<div id=\"detail\" class=\"plate\">x</div>\n\n[a](#detail) [b](#s1) [c](#/?q=x) note[^1]\n\n[^1]: n\n",
             "key",
             true,
         );
-        assert!(html.contains(r#"<div id="n-detail">"#), "{html}");
+        assert!(
+            html.contains(r#"<div id="n-detail""#) && !html.contains("plate"),
+            "{html}"
+        );
         assert!(html.contains(r##"href="#n-detail""##), "{html}");
         assert!(
             html.contains(r##"href="#s1""##) && html.contains(r#"id="s1""#),
@@ -965,22 +882,33 @@ mod tests {
             html.contains(r##"href="#n-1""##) && html.contains(r#"id="n-1""#),
             "{html}"
         );
+        assert!(html.contains(r#"class="footnote-definition""#), "{html}");
+    }
+
+    /// The reader's heading ids are the outline ordinals, whatever form the headings take.
+    #[test]
+    fn heading_ids_follow_outline() {
+        let doc = "# A\n\nUnderlined\n---\n\n> ## Quoted\n\n<div>\n# raw\n</div>\n\n## Last\n";
+        let html = render(doc, "key", true);
+        let last = outline::outline(doc)
+            .into_iter()
+            .find(|s| s.heading == "Last");
+        assert_eq!(last.map(|s| s.ord), Some(4));
+        assert!(html.contains(r#"<h2 id="s4">Last</h2>"#), "{html}");
     }
 
     /// The page may load the math typesetter and fonts it asks for, and nothing else.
     #[test]
     fn page_policy() {
-        let app = ASSETS.iter().find(|a| a.0 == "app.js").unwrap().2;
         let katex = re!(r"const KATEX = '(https://[^']+/)dist/")
-            .captures(app)
+            .captures(APP_JS)
             .unwrap();
         assert!(PAGE_POLICY.contains(&format!("script-src 'self' {};", &katex[1])));
         assert!(
             !PAGE_POLICY.contains("\n") && !PAGE_POLICY.contains("  "),
             "{PAGE_POLICY}"
         );
-        let page = ASSETS.iter().find(|a| a.0 == "index.html").unwrap().2;
-        assert!(!page.contains("<script>") && !page.contains(" onclick="));
+        assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" onclick="));
     }
 
     #[test]

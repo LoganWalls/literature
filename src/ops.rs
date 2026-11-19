@@ -12,15 +12,26 @@ use serde::Serialize;
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 
+/// Reading statuses, kept as `status/<name>` tags.
+pub const STATUSES: [&str; 3] = ["to-read", "reading", "read"];
+
+/// An item's details: `stacks show`, and the web page's details pane.
 #[derive(Debug, Serialize)]
 pub struct ItemView {
     pub key: String,
     pub title: String,
     pub authors: Vec<String>,
+    /// "Smith", "Smith & Doe", "Smith et al.".
+    pub authors_short: String,
     pub year: Option<i64>,
     pub kind: Kind,
     pub tags: Vec<String>,
+    /// Reading status, from the `status/...` tag.
+    pub status: Option<String>,
+    pub added: String,
     pub needs_review: bool,
+    /// A paper with no stored file: waiting for its PDF.
+    pub waiting: bool,
     /// The chosen cover figure (`stacks set <key> cover <path>`), if any.
     pub cover: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -29,6 +40,7 @@ pub struct ItemView {
     pub csl: Json,
     pub files: Vec<FileEntry>,
     pub conversion: Conversion,
+    /// Null until content.md exists.
     pub content_tokens: Option<usize>,
     pub notes_tokens: Option<usize>,
     pub outline: Vec<Section>,
@@ -40,14 +52,21 @@ pub struct ItemView {
 pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
     let m = lib.load(key)?;
     let content = lib.read(key, CONTENT);
+    let status = (m.stacks.tags.iter())
+        .find_map(|t| t.strip_prefix("status/"))
+        .filter(|s| STATUSES.contains(s));
     Ok(ItemView {
         key: key.into(),
         title: m.title.clone(),
         authors: m.author.iter().map(Name::display).collect(),
+        authors_short: m.authors_short(),
         year: m.year(),
         kind: m.stacks.kind,
         tags: m.stacks.tags.clone(),
+        status: status.map(Into::into),
+        added: m.stacks.added.clone(),
         needs_review: m.stacks.needs_review,
+        waiting: m.stacks.kind == Kind::Paper && m.stacks.files.is_empty(),
         cover: m.stacks.cover.clone(),
         arxiv: m.stacks.arxiv.clone(),
         csl: m.to_csl_json(),

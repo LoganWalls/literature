@@ -146,11 +146,10 @@ impl Page {
     }
 
     fn pdf_url(&self) -> Option<String> {
-        let u = reqwest::Url::parse(&self.base)
-            .ok()?
-            .join(&self.get(&["citation_pdf_url"])?)
-            .ok()?;
-        Some(u.into())
+        let pdf = self.get(&["citation_pdf_url"])?;
+        let url =
+            reqwest::Url::parse(&pdf).or_else(|_| reqwest::Url::parse(&self.base)?.join(&pdf));
+        Some(url.ok()?.into())
     }
 
     /// A scholarly page described by citation_* tags.
@@ -182,20 +181,15 @@ impl Page {
         r
     }
 
-    /// A web page or social post. `url` is where the page was fetched from (or the URL given
+    /// A web page (social posts too). `url` is where the page was fetched from (or the URL given
     /// with a saved file); it beats the canonical link and any "saved from" URL.
     pub fn web(&self, url: Option<&str>) -> Resolved {
         let canonical = self.canonical.clone().or_else(|| self.get(&["og:url"]));
         let page_url = url
             .map(str::to_string)
-            .or_else(|| canonical.clone().filter(|c| c.starts_with("http")))
+            .or_else(|| canonical.filter(|c| c.starts_with("http")))
             .or_else(|| self.saved_from.clone());
         let ld_kind = self.ld.kind.as_deref().unwrap_or("");
-        let is_post = [page_url.as_deref(), canonical.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(is_social)
-            || matches!(ld_kind, "SocialMediaPosting" | "DiscussionForumPosting");
 
         // JSON-LD headlines are sometimes descriptions (Wikipedia): prefer one contained in
         // the page's own title.
@@ -206,8 +200,8 @@ impl Page {
         let ld_title = (self.ld.titles.iter())
             .find(|t| page_title.as_deref().unwrap_or("").contains(t.as_str()))
             .or(self.ld.titles.first());
-        let mut title = ld_title.cloned().or(page_title);
-        let mut authors = if self.ld.authors.is_empty() {
+        let title = ld_title.cloned().or(page_title);
+        let authors: Vec<String> = if self.ld.authors.is_empty() {
             let mut seen = std::collections::HashSet::new();
             let names = self.all(AUTHORS).into_iter();
             names
@@ -218,45 +212,16 @@ impl Page {
         };
         let description = self.get(DESCRIPTION).or(self.ld.description.clone());
 
-        if is_post {
-            // X: `Name on X: "post text" / X`.  Bluesky: `Name (@handle)`, text in the description.
-            let x = re!(r#"^(.+?) on (?:X|Twitter): ["“](.*)["”]\s*(?:/ (?:X|Twitter))?$"#);
-            let bsky = re!(r"^(.*?)\s*\((@[\w.\-]+)\)$");
-            if let Some(c) = title.as_deref().and_then(|t| x.captures(t)) {
-                if authors.is_empty() {
-                    authors.push(c[1].into());
-                }
-                title = Some(c[2].into());
-            } else if let Some(c) = title.as_deref().and_then(|t| bsky.captures(t)) {
-                if authors.is_empty() {
-                    authors.push(
-                        if c[1].trim().is_empty() {
-                            &c[2]
-                        } else {
-                            c[1].trim()
-                        }
-                        .into(),
-                    );
-                }
-                title = description.clone().or(title);
-            }
-            title = title.map(|t| truncate_words(&t, 120));
-        }
-
         let mut r = Resolved::default();
         let m = &mut r.meta;
-        m.stacks.needs_review = title.is_none() || (is_post && authors.is_empty());
+        m.stacks.needs_review = title.is_none();
         m.title = title
             .or(page_url.clone())
             .unwrap_or_else(|| "Untitled page".into());
-        m.author = authors
-            .iter()
-            .map(|a| {
-                if looks_personal(a) {
-                    Name::parse(a)
-                } else {
-                    Name::literal(a)
-                }
+        m.author = (authors.iter())
+            .map(|a| match looks_personal(a) {
+                true => Name::parse(a),
+                false => Name::literal(a),
             })
             .collect();
         m.issued = (self
@@ -270,9 +235,9 @@ impl Page {
         m.container_title = (self.get(SITE).or(self.ld.publisher.clone()))
             .or_else(|| page_url.as_deref().and_then(host));
         m.url = page_url;
-        m.abstract_ = description; // for posts, usually the post text
+        m.abstract_ = description; // for social posts, usually the post text
         m.csl_type = match ld_kind {
-            _ if is_post => "post",
+            "SocialMediaPosting" | "DiscussionForumPosting" => "post",
             "BlogPosting" | "LiveBlogPosting" => "post-weblog",
             t if t.ends_with("NewsArticle") => "article-newspaper",
             _ => "webpage",
@@ -287,8 +252,7 @@ impl Page {
         );
         m.stacks.kind = Kind::Web;
         r.notes.push(format!(
-            "web {} (metadata from {})",
-            if is_post { "post" } else { "page" },
+            "web page (metadata from {})",
             if self.ld.kind.is_some() {
                 "JSON-LD/OpenGraph"
             } else {
@@ -298,23 +262,6 @@ impl Page {
         r
     }
 }
-
-const LD_ARTICLE_TYPES: &[&str] = &[
-    "Article",
-    "BlogPosting",
-    "NewsArticle",
-    "ScholarlyArticle",
-    "TechArticle",
-    "Report",
-    "SocialMediaPosting",
-    "DiscussionForumPosting",
-    "Posting",
-    "AnalysisNewsArticle",
-    "OpinionNewsArticle",
-    "ReportageNewsArticle",
-    "LiveBlogPosting",
-    "WebPage",
-];
 
 impl LinkedData {
     fn collect(&mut self, v: &Json) {
@@ -329,7 +276,12 @@ impl LinkedData {
                     Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).collect(),
                     _ => vec![],
                 };
-                let Some(t) = types.into_iter().find(|t| LD_ARTICLE_TYPES.contains(t)) else {
+                let article = |t: &&str| {
+                    t.ends_with("Article")
+                        || t.ends_with("Posting")
+                        || ["Report", "WebPage"].contains(t)
+                };
+                let Some(t) = types.into_iter().find(article) else {
                     return;
                 };
                 // A specific article type beats a generic WebPage seen earlier.
@@ -460,60 +412,6 @@ fn host(url: &str) -> Option<String> {
     Some(u.host_str()?.trim_start_matches("www.").to_lowercase())
 }
 
-fn is_social(url: &str) -> bool {
-    const HOSTS: &[&str] = &[
-        "twitter.com",
-        "x.com",
-        "bsky.app",
-        "threads.net",
-        "threads.com",
-        "reddit.com",
-        "news.ycombinator.com",
-        "facebook.com",
-        "instagram.com",
-        "tumblr.com",
-        "mastodon.social",
-    ];
-    let social_host = host(url).is_some_and(|h| {
-        h.starts_with("mastodon.")
-            || HOSTS
-                .iter()
-                .any(|s| h == *s || h.ends_with(&format!(".{s}")))
-    });
-    social_host || url.contains("linkedin.com/posts/")
-}
-
-/// "Jane Q. Doe", "Ludwig van Beethoven" → a person; "@handle", "Reuters",
-/// "Contributors to Wikimedia projects" → a literal name.
-fn looks_personal(s: &str) -> bool {
-    const PARTICLES: &[&str] = &[
-        "van", "von", "de", "der", "den", "da", "di", "du", "la", "le", "del", "dos", "bin", "al",
-    ];
-    let words: Vec<&str> = s.split_whitespace().collect();
-    !s.starts_with('@')
-        && (2..=4).contains(&words.len())
-        && words
-            .iter()
-            .all(|w| w.starts_with(char::is_uppercase) || PARTICLES.contains(w))
-}
-
-fn truncate_words(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.into();
-    }
-    let mut out = String::new();
-    for w in s.split_whitespace() {
-        if out.chars().count() + w.chars().count() + 1 > max {
-            break;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(w);
-    }
-    out + "…"
-}
-
 /// Dates in URL paths: /2024/12/31/, /2024/Dec/31/, /2024-12-31-, /2024/12/.
 fn date_from_url(url: &str) -> Option<Date> {
     const MONTHS: [&str; 12] = [
@@ -590,9 +488,37 @@ pub fn snapshot(lib: &Library, input: SnapshotInput) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// "Jane Q. Doe", "Ludwig van Beethoven" → a person; "@handle", "Reuters",
+/// "Contributors to Wikimedia projects" → a literal name.
+fn looks_personal(s: &str) -> bool {
+    const PARTICLES: &[&str] = &[
+        "van", "von", "de", "der", "den", "da", "di", "du", "la", "le", "del", "dos", "bin", "al",
+    ];
+    let words: Vec<&str> = s.split_whitespace().collect();
+    !s.starts_with('@')
+        && (2..=4).contains(&words.len())
+        && words
+            .iter()
+            .all(|w| w.starts_with(char::is_uppercase) || PARTICLES.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn organisations_are_not_split_into_names() {
+        let html = r#"<html><head><title>Topic</title>
+        <meta name="author" content="Contributors to Wikimedia projects"></head></html>"#;
+        let m = Page::parse(html, "")
+            .web(Some("https://example.org/t"))
+            .meta;
+        assert_eq!(
+            m.author[0].literal.as_deref(),
+            Some("Contributors to Wikimedia projects")
+        );
+        assert!(looks_personal("Ludwig van Beethoven") && !looks_personal("Reuters"));
+    }
 
     #[test]
     fn json_ld_blog() {
@@ -611,18 +537,6 @@ mod tests {
         assert_eq!(m.year(), Some(2024));
         assert_eq!(m.container_title.as_deref(), Some("Some Blog"));
         assert_eq!(m.stacks.kind, Kind::Web);
-    }
-
-    #[test]
-    fn x_post_title() {
-        let html = r#"<html><head><title>Jane Doe on X: "Hot take: things are complicated" / X</title></head></html>"#;
-        let m = Page::parse(html, "")
-            .web(Some("https://x.com/jane/status/123"))
-            .meta;
-        assert_eq!(m.stacks.kind, Kind::Web);
-        assert_eq!(m.csl_type, "post");
-        assert_eq!(m.title, "Hot take: things are complicated");
-        assert_eq!(m.author[0].family.as_deref(), Some("Doe"));
     }
 
     #[test]

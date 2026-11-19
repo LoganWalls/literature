@@ -188,16 +188,24 @@ async function showSheet(r) {
   }
 }
 
+// /files/<key>/<path>, for a file in an item's folder.
+const fileUrl = (key, path) => `/files/${encodeURIComponent(key)}/${path.split('/').map(encodeURIComponent).join('/')}`;
+
 function drawDetail(d) {
   detail = d;
-  const cite = [d.venue, d.volume && (d.issue ? `${d.volume}(${d.issue})` : d.volume), d.pages, d.year].filter(Boolean).join(', ');
+  const c = d.csl, venue = c['container-title'];
+  const cite = [venue, c.volume && (c.issue ? `${c.volume}(${c.issue})` : c.volume), c.page, d.year].filter(Boolean).join(', ');
+  const date = c.issued?.['date-parts']?.[0]?.map((n, i) => (i ? String(n).padStart(2, '0') : n)).join('-');
+  // The chosen cover, else the first figure.
+  const cover = d.cover ? d.figures.find((f) => f.path === d.cover) || { path: d.cover } : d.figures[0];
+  const original = d.files.find((f) => f.role === 'primary');
   const row = (k, v) => (v ? `<div><dt>${k}</dt><dd>${v}</dd></div>` : '');
   const link = (url, text) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>`;
   const conv = d.conversion.status;
   const wait = { pending: 'Waiting to be converted', running: 'Converting now', failed: 'Conversion failed', none: 'No readable text' }[conv] || 'No readable text';
   const tags = d.tags.filter((t) => !t.startsWith('status/'));
   $('#detail').innerHTML = `
-    ${d.cover ? `<figure class="d-fig"><div class="fig"><img src="${esc(d.cover.src)}" alt=""></div>${d.cover.caption ? `<figcaption>${esc(d.cover.caption)}</figcaption>` : ''}</figure>` : '<div class="d-nofig"></div>'}
+    ${cover ? `<figure class="d-fig"><div class="fig"><img src="${esc(fileUrl(d.key, cover.path))}" alt=""></div>${cover.caption ? `<figcaption>${esc(cover.caption)}</figcaption>` : ''}</figure>` : '<div class="d-nofig"></div>'}
     <header class="d-head">
       <h2 class="d-title">${esc(d.title)}</h2>
       <p class="d-authors">${esc(d.authors.join(', '))}</p>
@@ -207,23 +215,23 @@ function drawDetail(d) {
     <div class="d-controls">
       <div class="d-status" role="group" aria-label="Reading status">${STATUS.map(([s, l]) => `<button type="button" data-status="${s}" aria-pressed="${d.status === s}">${l}</button>`).join('')}</div>
       <div class="d-actions">
-        ${d.has_content ? `<a class="btn primary" href="${href({ read: d.key })}">Read</a>` : `<span class="d-wait">${wait}</span>`}
-        ${d.original ? `<a class="btn" href="${esc(d.original.url)}" target="_blank" rel="noopener">Open ${esc(d.original.label)}</a>` : ''}
+        ${d.content_tokens != null ? `<a class="btn primary" href="${href({ read: d.key })}">Read</a>` : `<span class="d-wait">${wait}</span>`}
+        ${original ? `<a class="btn" href="${esc(fileUrl(d.key, original.path))}" target="_blank" rel="noopener">Open ${original.path.endsWith('.pdf') ? 'PDF' : 'saved page'}</a>` : ''}
       </div>
     </div>
-    ${d.abstract ? `<section class="d-sec"><h3>Abstract</h3><p>${esc(d.abstract)}</p></section>` : ''}
+    ${c.abstract ? `<section class="d-sec"><h3>Abstract</h3><p>${esc(c.abstract)}</p></section>` : ''}
     <section class="d-sec d-notes"><div class="d-sec-head"><h3>Notes</h3><button type="button" class="d-edit">${d.notes.trim() ? 'Edit' : 'Write a note'}</button></div>
       <div class="d-notes-body">${d.notes.trim() ? d.notes_html : '<p class="d-empty">No notes yet.</p>'}</div></section>
     <section class="d-sec"><h3>Tags</h3><div class="d-taglist">
       ${tags.map((t) => `<span class="tag"><a href="${tagHref(t)}">${esc(t)}</a><button type="button" data-untag="${esc(t)}" aria-label="Remove tag ${esc(t)}">×</button></span>`).join('')}
       <input class="tag-add" placeholder="Add tag" aria-label="Add tag" list="alltags" autocapitalize="off" spellcheck="false"></div></section>
     <section class="d-sec d-pub"><h3>Publication</h3><dl>
-      ${row('Published in', esc(d.venue))}${row('Volume', esc(d.volume))}${row('Issue', esc(d.issue))}${row('Pages', esc(d.pages))}
-      ${row('Date', esc(d.date))}${row('Publisher', esc(d.publisher))}${row('Type', esc(d.type))}
-      ${row('DOI', d.doi && link('https://doi.org/' + d.doi, d.doi))}${row('arXiv', d.arxiv && link('https://arxiv.org/abs/' + d.arxiv, d.arxiv))}
-      ${row('Link', d.url && (/^https?:\/\//i.test(d.url) ? link(d.url, d.url.replace(/^https?:\/\/(www\.)?/i, '')) : esc(d.url)))}
+      ${row('Published in', esc(venue))}${row('Volume', esc(c.volume))}${row('Issue', esc(c.issue))}${row('Pages', esc(c.page))}
+      ${row('Date', esc(date))}${row('Publisher', esc(c.publisher))}${row('Type', esc(c.type))}
+      ${row('DOI', c.DOI && link('https://doi.org/' + c.DOI, c.DOI))}${row('arXiv', d.arxiv && link('https://arxiv.org/abs/' + d.arxiv, d.arxiv))}
+      ${row('Link', c.URL && (/^https?:\/\//i.test(c.URL) ? link(c.URL, c.URL.replace(/^https?:\/\/(www\.)?/i, '')) : esc(c.URL)))}
       ${row('Citekey', `<code>${esc(d.key)}</code>`)}${row('Added', esc((d.added || '').slice(0, 10)))}
-      ${row('Files', d.files.map((f) => link(f.url, f.path)).join(', '))}
+      ${row('Files', d.files.map((f) => link(fileUrl(d.key, f.path), f.path)).join(', '))}
     </dl></section>`;
 }
 
@@ -264,13 +272,16 @@ function drawRef(ref, ids) {
 async function change(action, body) {
   try {
     drawDetail(await api(`/api/items/${encodeURIComponent(detail.key)}/${action}`, body));
-    if (!route().read) { home = null; refresh(); }
   } catch (e) {
     // Keep what the user typed; say what went wrong at the top of the sheet.
     $('#d-err')?.remove();
     $('#detail').insertAdjacentHTML('afterbegin', `<p class="error" id="d-err" role="alert">${esc(e.message)}</p>`);
     $('#sheet').scrollTop = 0;
+    return;
   }
+  // The lists behind the sheet and the tag suggestions may have changed.
+  await loadHome(true).catch(() => {});
+  if (!route().read) refresh();
 }
 
 $('#detail').addEventListener('click', (e) => {

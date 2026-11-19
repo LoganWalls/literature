@@ -98,6 +98,27 @@ pub fn looks_html(data: &[u8]) -> bool {
     head.contains("<html") || head.contains("<!doctype html") || head.contains("<head")
 }
 
+/// Decode `%XX` escapes; anything else is kept as is.
+pub fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |j: usize| b.get(j).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub fn is_http(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }

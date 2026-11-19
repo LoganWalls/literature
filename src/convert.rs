@@ -172,15 +172,15 @@ fn run_plan(lib: &Library, meta: &Meta, plan: &Plan) -> Result<()> {
             frontmatter(meta, plan.converter, &plan.input)
         );
 
+        if !item.join(crate::library::META).is_file() {
+            return Err(err!(NotFound, "{} was removed during conversion", meta.key));
+        }
         let installed = item.join("images");
         if installed.exists() {
             std::fs::remove_dir_all(&installed)?;
         }
         if stored > 0 {
             std::fs::rename(&images, &installed)?;
-        }
-        if !item.join(crate::library::META).is_file() {
-            return Err(err!(NotFound, "{} was removed during conversion", meta.key));
         }
         atomic_write(&item.join(CONTENT), content.as_bytes())
     })();
@@ -254,15 +254,10 @@ fn run_converter(lib: &Library, plan: &Plan, input: &Path, out: &Path, log: &Pat
 /// as `<object>` become `<img>`, math in headings becomes `$tex$`, links in headings are
 /// unwrapped (extractors drop them with their text), the abstract heading becomes an h2.
 pub fn clean_arxiv_html(html: &str) -> String {
-    let attr = |tag: &str, name: &str| {
-        let re = regex::Regex::new(&format!(r#"\b{name}\s*=\s*"([^"]*)""#)).unwrap();
-        re.captures(tag).map(|c| c[1].to_string())
-    };
     let html = re!(r"(?s)<object\b([^>]*)>(.*?)</object>").replace_all(html, |c: &Captures| {
-        let image = attr(&c[1], "type").is_some_and(|t| t.starts_with("image/"))
-            || c[1].contains("ltx_graphics");
-        match (image, attr(&c[1], "data")) {
-            (true, Some(src)) => format!(r#"<img src="{src}" alt="">"#),
+        let image = re!(r#"\btype\s*=\s*"image/"#).is_match(&c[1]) || c[1].contains("ltx_graphics");
+        match (image, re!(r#"\bdata\s*=\s*"([^"]*)""#).captures(&c[1])) {
+            (true, Some(src)) => format!(r#"<img src="{}" alt="">"#, &src[1]),
             _ => c[0].to_string(),
         }
     });
@@ -419,13 +414,17 @@ fn store_image(
 
 /// A converter-written file referenced by a relative link (never outside `out_dir`).
 fn local_file(out_dir: &Path, target: &str) -> Option<std::path::PathBuf> {
-    if target.contains("://") || target.starts_with("//") || target.split('/').any(|p| p == "..") {
+    if target.contains("://") || target.starts_with("//") {
         return None;
     }
-    [target, &target.replace("%20", " ")]
+    let decoded = String::from_utf8_lossy(&crate::util::percent_decode(target)).into_owned();
+    let inside = |t: &&str| !t.split(['/', '\\']).any(|p| p == "..");
+    let found = [target, decoded.as_str()]
         .into_iter()
+        .filter(inside)
         .map(|t| out_dir.join(t.trim_start_matches("./")))
-        .find(|p| p.starts_with(out_dir) && p.is_file())
+        .find(|p| p.starts_with(out_dir) && p.is_file());
+    found
 }
 
 fn url_file_name(s: &str) -> String {
@@ -446,30 +445,9 @@ fn decode_data_uri(s: &str) -> Option<(String, Vec<u8>)> {
             .collect();
         STANDARD_NO_PAD.decode(clean).ok()?
     } else {
-        percent_decode(data)
+        crate::util::percent_decode(data)
     };
     (!bytes.is_empty()).then_some((mime, bytes))
-}
-
-fn percent_decode(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        if let (b'%', Some(Some(h)), Some(Some(l))) = (
-            b[i],
-            b.get(i + 1).map(|c| hex(*c)),
-            b.get(i + 2).map(|c| hex(*c)),
-        ) {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 fn looks_like_image(b: &[u8]) -> bool {
@@ -504,10 +482,10 @@ mod tests {
         std::fs::write(out.join("images/a.jpg"), b"\xff\xd8xx").unwrap();
         std::fs::write(dir.path().join("secret.png"), b"x").unwrap();
         let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-        let md = format!("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](images/a.jpg) ![d]({png})");
+        let md = format!("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](%2e%2e/secret.png) ![](images/a.jpg) ![d]({png})");
         let (md, n) = localize_images(&md, &out, &imgs, None, &offline());
         assert_eq!(n, 2, "{md}");
-        assert!(md.starts_with("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](images/a.jpg) ![d](images/inline-"), "{md}");
+        assert!(md.starts_with("x ![](images/a.jpg) y ![f](missing.png) ![](../secret.png) ![](%2e%2e/secret.png) ![](images/a.jpg) ![d](images/inline-"), "{md}");
         assert!(imgs.join("a.jpg").is_file());
     }
 

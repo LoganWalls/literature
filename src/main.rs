@@ -115,12 +115,8 @@ enum Cmd {
     Guide,
     /// Show the conversion queue: pending, running and failed items
     Jobs,
-    /// Run the conversion worker in the foreground
-    Worker {
-        /// Exit when the queue is empty
-        #[arg(long)]
-        exit_when_idle: bool,
-    },
+    /// Convert the queued items in the foreground; exits when the queue is empty
+    Worker,
     /// Queue items for conversion again
     Reconvert {
         #[arg(required_unless_present_any = ["all", "failed"])]
@@ -553,9 +549,9 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
 
-        Cmd::Worker { exit_when_idle } => {
+        Cmd::Worker => {
             let lib = open()?;
-            let processed = worker::run(&lib, exit_when_idle)?;
+            let processed = worker::run(&lib)?;
             print_json(json!({ "processed": processed }));
         }
 

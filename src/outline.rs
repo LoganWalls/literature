@@ -1,11 +1,13 @@
 //! Heading outline of content.md, with byte ranges and approximate token counts.
 
+use crate::util::collapse_ws;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Section {
-    /// 1-based position in the outline (`#5`).
+    /// 1-based position in the outline (`#5`); also the reader's heading id `s<ord>`.
     pub ord: usize,
     pub level: usize,
     /// Leading section number of the heading ("3.2"), if any.
@@ -13,10 +15,20 @@ pub struct Section {
     pub number: Option<String>,
     pub heading: String,
     pub tokens: usize,
-    /// Byte range in content.md: the heading line up to the next heading of the same or a
-    /// higher level.
+    /// Byte range in content.md: the heading up to the next heading of the same or a higher
+    /// level.
     #[serde(skip)]
     pub span: Range<usize>,
+}
+
+/// The markdown parser for content.md and notes. The outline and the web reader both use it,
+/// so they find the same headings and the reader's ids match the outline ordinals.
+pub fn markdown(text: &str) -> Parser<'_> {
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_MATH;
+    Parser::new_ext(text, opts)
 }
 
 /// Rough token estimate (~4 bytes per token for English prose).
@@ -24,61 +36,47 @@ pub fn tokens(s: &str) -> usize {
     s.len().div_ceil(4)
 }
 
-/// Byte offset where the body starts, after a `+++` (or `---`) frontmatter block.
+/// Byte offset where the body starts, after the `+++` frontmatter block stacks writes.
 pub fn body_start(text: &str) -> usize {
-    for fence in ["+++", "---"] {
-        let Some(rest) = text.strip_prefix(fence) else {
-            continue;
-        };
-        if !rest.starts_with(['\n', '\r']) {
-            continue;
-        }
-        if let Some(i) = rest.find(&format!("\n{fence}")) {
-            let end = fence.len() + i + 1 + fence.len();
-            return end + text[end..].len() - text[end..].trim_start_matches(['\n', '\r']).len();
-        }
-    }
-    0
+    let Some(i) = text.strip_prefix("+++\n").and_then(|r| r.find("\n+++")) else {
+        return 0;
+    };
+    let rest = &text[i + 8..];
+    text.len() - rest.trim_start_matches(['\n', '\r']).len()
 }
 
 pub fn outline(text: &str) -> Vec<Section> {
-    // (start offset, level, heading) of every ATX heading outside code fences and $$ blocks.
+    // (start offset, level, heading) of every heading.
+    let start = body_start(text);
     let mut raw: Vec<(usize, usize, String)> = Vec::new();
-    let (mut in_code, mut in_math) = (false, false);
-    let mut pos = body_start(text);
-    for line in text[pos..].split_inclusive('\n') {
-        let t = line.trim_end();
-        let tt = t.trim_start();
-        if tt.starts_with("```") || tt.starts_with("~~~") {
-            in_code = !in_code;
-        } else if tt == "$$" {
-            in_math = !in_math;
-        } else if !in_code && !in_math {
-            let hashes = t.len() - t.trim_start_matches('#').len();
-            let rest = &t[hashes..];
-            let heading = rest.trim().trim_end_matches('#').trim();
-            if (1..=6).contains(&hashes) && rest.starts_with(' ') && !heading.is_empty() {
-                raw.push((pos, hashes, heading.to_string()));
+    let mut inside = false;
+    for (ev, at) in markdown(&text[start..]).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::Heading { level, .. }) => {
+                raw.push((start + at.start, level as usize, String::new()));
+                inside = true;
             }
+            Event::End(TagEnd::Heading(_)) => inside = false,
+            Event::Text(t) | Event::Code(t) if inside => raw.last_mut().unwrap().2 += &t,
+            Event::InlineMath(t) if inside => raw.last_mut().unwrap().2 += &format!("${t}$"),
+            Event::SoftBreak | Event::HardBreak if inside => raw.last_mut().unwrap().2 += " ",
+            _ => {}
         }
-        pos += line.len();
     }
 
     // Converters like MinerU often emit every heading at one level. If all headings after the
     // first share a level, derive depth from the numbering instead ("3.2.1" → 3). The first
     // heading keeps its level as the title, unless it is numbered itself.
-    let numbers: Vec<Option<String>> = raw.iter().map(|(_, _, h)| section_number(h)).collect();
+    let headings: Vec<String> = raw.iter().map(|r| collapse_ws(&r.2)).collect();
+    let numbers: Vec<Option<String>> = headings.iter().map(|h| section_number(h)).collect();
     let flat = raw.len() > 2 && raw[1..].iter().all(|r| r.1 == raw[1].1);
     let min_level = raw.iter().map(|r| r.1).min().unwrap_or(1);
-    let levels: Vec<usize> = raw
-        .iter()
-        .zip(&numbers)
-        .enumerate()
+    let levels: Vec<usize> = (0..raw.len())
         .map(
-            |(i, ((_, level, _), num))| match (flat && (i > 0 || num.is_some()), num) {
+            |i| match (flat && (i > 0 || numbers[i].is_some()), &numbers[i]) {
                 (true, Some(n)) => min_level + n.split('.').count(),
                 (true, None) => min_level + 1,
-                (false, _) => *level,
+                (false, _) => raw[i].1,
             },
         )
         .collect();
@@ -93,7 +91,7 @@ pub fn outline(text: &str) -> Vec<Section> {
                 ord: i + 1,
                 level: levels[i],
                 number: numbers[i].clone(),
-                heading: raw[i].2.clone(),
+                heading: headings[i].clone(),
                 tokens: tokens(&text[start..end]),
                 span: start..end,
             }
@@ -118,55 +116,6 @@ pub fn section_number(heading: &str) -> Option<String> {
                     && p.chars().all(|c| c.is_ascii_uppercase())))
     });
     ok.then(|| first.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_sections() {
-        let doc = "+++\nkey = \"x\"\n+++\n\n# Title\nintro\n## 1 Intro\naaa\n## 2 Method\nbbb\n### 2.1 Data\nccc\n## 3 Results\nddd\n";
-        assert_eq!(&doc[body_start(doc)..body_start(doc) + 7], "# Title");
-        let o = outline(doc);
-        assert_eq!(o.len(), 5);
-        assert_eq!(o[0].heading, "Title");
-        assert_eq!(o[2].number.as_deref(), Some("2"));
-        let method = &doc[o[2].span.clone()];
-        assert!(method.contains("2.1 Data") && !method.contains("Results"));
-    }
-
-    #[test]
-    fn flat_numbered_without_title() {
-        let o = outline("# 1 Intro\na\n# 2 Method\nb\n# 3 Results\nc\n");
-        assert!(o.iter().all(|s| s.level == 2), "{o:?}");
-        assert_eq!(o[0].span, 0..12);
-    }
-
-    #[test]
-    fn flat_headings_use_numbering() {
-        let doc = "# Paper\n# 1. Intro\nx\n# 2. Method\ny\n# 2.1 Data\nz\n# 3. End\n";
-        let o = outline(doc);
-        let m = o.iter().find(|s| s.number.as_deref() == Some("2")).unwrap();
-        let body = &doc[m.span.clone()];
-        assert!(
-            body.contains("2.1 Data") && !body.contains("3. End"),
-            "{body}"
-        );
-    }
-
-    #[test]
-    fn ignores_code_and_non_headings() {
-        assert_eq!(outline("# A\n```\n# not heading\n```\n#hashtag\n").len(), 1);
-    }
-
-    #[test]
-    fn numbers() {
-        assert_eq!(section_number("IV. Results").as_deref(), Some("IV"));
-        assert_eq!(section_number("A.1 Proofs").as_deref(), Some("A.1"));
-        assert_eq!(section_number("A Study"), None);
-        assert_eq!(section_number("2"), None);
-    }
 }
 
 /// An image referenced from content.md.
@@ -218,4 +167,58 @@ pub fn figures(text: &str) -> Vec<Figure> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_sections() {
+        let doc = "+++\nkey = \"x\"\n+++\n\n# Title\nintro\n## 1 Intro\naaa\n## 2 Method\nbbb\n### 2.1 Data\nccc\n## 3 Results\nddd\n";
+        assert_eq!(&doc[body_start(doc)..body_start(doc) + 7], "# Title");
+        let o = outline(doc);
+        assert_eq!(o.len(), 5);
+        assert_eq!(o[0].heading, "Title");
+        assert_eq!(o[2].number.as_deref(), Some("2"));
+        let method = &doc[o[2].span.clone()];
+        assert!(method.contains("2.1 Data") && !method.contains("Results"));
+    }
+
+    #[test]
+    fn flat_numbered_without_title() {
+        let o = outline("# 1 Intro\na\n# 2 Method\nb\n# 3 Results\nc\n");
+        assert!(o.iter().all(|s| s.level == 2), "{o:?}");
+        assert_eq!(o[0].span, 0..12);
+    }
+
+    #[test]
+    fn flat_headings_use_numbering() {
+        let doc = "# Paper\n# 1. Intro\nx\n# 2. Method\ny\n# 2.1 Data\nz\n# 3. End\n";
+        let o = outline(doc);
+        let m = o.iter().find(|s| s.number.as_deref() == Some("2")).unwrap();
+        let body = &doc[m.span.clone()];
+        assert!(
+            body.contains("2.1 Data") && !body.contains("3. End"),
+            "{body}"
+        );
+    }
+
+    /// Only what markdown reads as a heading counts: the web reader numbers the same ones.
+    #[test]
+    fn headings_as_markdown_reads_them() {
+        let doc = "# A\n```\n# not heading\n```\n#hashtag\n\nUnderlined $x$\n---\n\n> ## Quoted\n\n<div>\n# raw html\n</div>\n";
+        let o = outline(doc);
+        let names: Vec<&str> = o.iter().map(|s| s.heading.as_str()).collect();
+        assert_eq!(names, ["A", "Underlined $x$", "Quoted"]);
+        assert_eq!(&doc[o[1].span.start..o[1].span.start + 10], "Underlined");
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(section_number("IV. Results").as_deref(), Some("IV"));
+        assert_eq!(section_number("A.1 Proofs").as_deref(), Some("A.1"));
+        assert_eq!(section_number("A Study"), None);
+        assert_eq!(section_number("2"), None);
+    }
 }

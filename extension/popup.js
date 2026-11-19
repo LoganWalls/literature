@@ -61,7 +61,7 @@ function notices() {
     out.push(h('p', { class: 'notice warn' }, h('strong', {}, 'Waiting for PDF'), `${why} Open the PDF in a tab and click the button again.`));
   } else if (item.conversion.status === 'failed') {
     out.push(h('p', { class: 'notice warn' }, h('strong', {}, 'The full text could not be converted'), 'Run ', h('code', {}, `stacks reconvert ${item.key}`), ' to try again.'));
-  } else if (!item.has_content && ['pending', 'running'].includes(item.conversion.status)) {
+  } else if (item.content_tokens == null && ['pending', 'running'].includes(item.conversion.status)) {
     out.push(h('p', { class: 'notice' }, 'Converting the full text. It will be searchable when that finishes.'));
   }
   if (item.needs_review) {
@@ -76,7 +76,7 @@ function showItem() {
   main.replaceChildren(
     h('p', { class: 'state' }, stateLine()),
     h('h1', { class: 'title' }, item.title),
-    h('p', { class: 'byline' }, byline([item.authors_short, item.year, item.venue])),
+    h('p', { class: 'byline' }, byline([item.authors_short, item.year, item.csl['container-title']])),
     ...notices(),
     h('div', { class: 'row' },
       h('span', { class: 'label' }, 'Status'),

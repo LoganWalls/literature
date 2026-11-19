@@ -466,7 +466,7 @@ fn web_refuses_other_sites() {
             assert!(head.contains(want), "{path}: {head}");
         }
         let policy = head.contains("content-security-policy: default-src 'self'");
-        assert_eq!(policy, path != "/api/items/none", "{path}: {head}");
+        assert!(policy, "{path}: {head}");
     }
     assert_eq!(http_as(&addr, &evil, "GET", "/", None).0, 403);
     assert_eq!(http_as(&addr, "", "GET", "/api/home", None).0, 403);
@@ -721,7 +721,7 @@ fn browser_capture() {
     );
     assert_eq!(code, 200, "{detail}");
     assert_eq!(detail["waiting"], false);
-    assert_eq!(detail["original"]["label"], "PDF");
+    assert_eq!(detail["files"][0]["path"], "original.pdf", "{detail}");
     assert_eq!(get("/api/waiting")["count"], 0);
 
     // A PDF tab with nothing to identify it: added, flagged for review.
