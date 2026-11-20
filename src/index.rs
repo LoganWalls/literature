@@ -25,7 +25,7 @@ CREATE TABLE items (
 );
 CREATE INDEX items_norm_title ON items(norm_title);
 CREATE INDEX items_status ON items(status);
--- identifiers for dedup and key lookup: doi, arxiv, url (web items), sha256 (stored files)
+-- identifiers for dedup and key lookup: doi, arxiv, pmid, isbn, url (web items), sha256 (stored files)
 CREATE TABLE ids (item_id TEXT, scheme TEXT, value TEXT);
 CREATE INDEX ids_value ON ids(scheme, value);
 CREATE INDEX ids_item ON ids(item_id);
@@ -184,6 +184,7 @@ impl Index {
             ids.push(("arxiv", a.clone()));
             ids.push(("doi", arxiv_doi(a)));
         }
+        ids.extend(m.catalogue_ids());
         if m.stacks.kind != Kind::Paper {
             let urls = [m.url.as_deref(), m.stacks.source.as_deref()];
             ids.extend(

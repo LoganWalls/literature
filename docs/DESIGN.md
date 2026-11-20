@@ -11,14 +11,14 @@ button.
 | Language | Rust core (single `stacks` binary). Document conversion runs **external commands** (MinerU for PDF, Defuddle for HTML), so heavy Python/Node dependencies stay out of the core. |
 | Source of truth | **Folders on disk**, one per item. SQLite is a rebuildable index. |
 | Agent interface | CLI with JSON output (text for `read`, `note`, `export`, `guide`). The web UI is a thin layer over the same library code. |
-| Network | Fetch freely (Crossref, arXiv, Semantic Scholar, DOI resolution, page downloads). All processing is local. |
+| Network | Fetch freely (Crossref, arXiv, Semantic Scholar, PubMed, Library of Congress, Open Library, DOI resolution, page downloads). All processing is local. |
 | Converted text | Prefer structured sources (arXiv HTML) over PDF OCR; fall back to the PDF converter. |
 | IDs | Citekeys (`vaswani2017attention`) are the folder names: `{first author family}{year}{first significant title word}`, lowercased ASCII, with `a`, `b`, … on collisions. Web items without authors use the site name. `stacks rename` changes one. |
 | Metadata | One `meta.toml` per item: CSL-JSON field names plus a `[stacks]` table. One `DOI` (the published one when known). BibTeX and CSL-JSON are exports. |
 | Kinds | `paper` or `web` (web pages and social posts; the CSL `type` tells them apart). |
 | Tags | Hierarchical strings with `/` (`status/to-read`, `project/thesis/ch2`). A tag filter matches the tag and its children. Reading status is a tag convention (`status/to-read`, `status/reading`, `status/read`). |
 | Notes | One free-form `notes.md` per item. |
-| Duplicates | Detected on add (DOI, arXiv id, normalized title + year, normalized URL for web items, file sha256). A match stores the new file as another version of the existing item. |
+| Duplicates | Detected on add (DOI, arXiv id, PubMed id, ISBN, normalized title + year, normalized URL for web items, file sha256). A match stores the new file as another version of the existing item. |
 | Processing | `add` is fast; a background worker converts. The queue is the items whose `[stacks.conversion] status` is `pending`; there is no jobs table. |
 | Search | SQLite FTS5. |
 | Library | One library root, git-friendly (text files diff cleanly, the index is gitignored). Git is up to the user. |
@@ -102,13 +102,18 @@ source = "https://arxiv.org/pdf/1706.03762v7"
 
 ## Adding items
 
-`stacks add <input>` takes a DOI, an arXiv id or URL, any other URL, or a local PDF/HTML file.
+`stacks add <input>` takes a DOI, an arXiv id or URL, a PubMed id (`pmid:<n>` or a PubMed
+address), an ISBN (10 or 13 digits, check digit verified), any other URL, or a local PDF/HTML
+file.
 
 1. **Identify.** A local PDF: look for a DOI or arXiv id in its first pages (poppler's
    `pdftotext`/`pdfinfo`); otherwise guess from the PDF's metadata or file name and set
    `needs_review = true`.
 2. **Metadata.** DOI → Crossref (Semantic Scholar as fallback). arXiv → the arXiv API (plus the
-   published DOI if there is one). Other URLs → a known paper landing page takes the paper path;
+   published DOI if there is one). PubMed id → NCBI's efetch; a record with a DOI then takes
+   the DOI path, and its `PMID`/`PMCID` are kept. ISBN → the Library of Congress catalogue
+   (MARCXML over SRU), else Open Library; a book is a paper with CSL type `book`, so without a
+   file it waits for its PDF like any other paper. Other URLs → a known paper landing page takes the paper path;
    anything else is read from `citation_*` tags, JSON-LD, OpenGraph, `<time>` and the URL.
 3. **Duplicates.** Match against the index; a match stores the new file in the existing item (or
    does nothing for an identical file) and reports `merged` or `exists`.
@@ -323,7 +328,8 @@ One crate, `stacks` (library + binary):
 
 - `library` (folders, sync), `meta` (meta.toml), `index` (SQLite + FTS5), `citekey`, `ident`
   (DOI/arXiv/URL parsing), `outline`, `config`, `util`, `error`.
-- `remote` (HTTP; Crossref, arXiv, Semantic Scholar, Unpaywall; local PDF identification),
+- `remote` (HTTP; Crossref, arXiv, Semantic Scholar, Unpaywall, PubMed, Library of Congress,
+  Open Library; local PDF identification),
   `page` (HTML metadata, monolith snapshots), `ingest` (add, attach, capture, duplicates).
 - `convert` (converter runner, arXiv HTML cleanup, image localization), `worker` (queue, lock,
   wait).

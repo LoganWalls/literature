@@ -1,6 +1,6 @@
 ---
 name: stacks
-description: Use the user's local literature library (the `stacks` CLI) to add papers and web pages by DOI/arXiv/URL/file; search it; read converted papers section by section; take notes; tag; and export BibTeX/CSL-JSON. Use whenever the user mentions their library, stacks, reading or citing papers they have saved, or asks to save/read a paper or web page.
+description: Use the user's local literature library (the `stacks` CLI) to add papers, books and web pages by DOI/arXiv/PubMed id/ISBN/URL/file; search it; read converted papers section by section; take notes; tag; and export BibTeX/CSL-JSON. Use whenever the user mentions their library, stacks, reading or citing papers they have saved, or asks to save/read a paper or web page.
 ---
 
 # stacks

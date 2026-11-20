@@ -404,6 +404,389 @@ fn crossref_search(http: &Http, query: &str, page_text: &str) -> Result<Option<S
     Ok(best.map(|(_, doi)| doi))
 }
 
+// ---------------- PubMed ----------------
+
+/// Details for a PubMed id. A record with a DOI is looked up by its DOI like any other paper,
+/// so details and open-access PDFs come from the same places; otherwise PubMed's record is used.
+pub fn resolve_pmid(http: &Http, pmid: &str) -> Result<Resolved> {
+    let url = format!(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml&tool=stacks&id={pmid}"
+    );
+    let xml = http.get(&url, "application/xml")?.body;
+    let csl = pubmed_csl(&String::from_utf8_lossy(&xml))
+        .ok_or_else(|| err!(NotFound, "PubMed {pmid} not found"))?;
+    let doi = csl.get("DOI").and_then(Json::as_str).map(str::to_lowercase);
+    let mut r = match doi.as_deref().map(|d| (d, resolve_doi(http, d))) {
+        Some((_, Ok(r))) => r,
+        found => {
+            let mut r = Resolved::default();
+            r.meta.apply_csl_json(&csl);
+            r.meta.url = Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"));
+            if let Some((d, Err(e))) = found {
+                r.notes.push(format!(
+                    "DOI {d} could not be looked up ({}); details from PubMed",
+                    e.message
+                ));
+                find_open_access(http, &mut r, d);
+            }
+            r
+        }
+    };
+    for k in ["PMID", "PMCID"] {
+        if let Some(v) = csl.get(k).and_then(Json::as_str) {
+            r.meta.csl.insert(k.into(), v.into());
+        }
+    }
+    Ok(r)
+}
+
+/// CSL-JSON for the first article in a PubMed efetch reply.
+fn pubmed_csl(xml: &str) -> Option<Json> {
+    // efetch replies declare a DTD; roxmltree refuses those unless asked (it never fetches it).
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
+    let article = doc
+        .descendants()
+        .find(|n| n.has_tag_name("PubmedArticle"))?;
+    let at = |path: &str| {
+        path.split('/').try_fold(article, |n, name| {
+            n.children().find(|c| c.has_tag_name(name))
+        })
+    };
+    let text = |path: &str| at(path).map(xml_text).filter(|t| !t.is_empty());
+    let id = |kind: &str| {
+        let list = at("PubmedData/ArticleIdList")?;
+        let node = (list.children()).find(|n| n.attribute("IdType") == Some(kind))?;
+        Some(xml_text(node))
+    };
+    let a = "MedlineCitation/Article";
+    let mut v = serde_json::json!({ "type": "article-journal" });
+    let mut set = |k: &str, x: Option<String>| {
+        if let Some(x) = x {
+            v[k] = x.into();
+        }
+    };
+    let title = text(&format!("{a}/ArticleTitle")).or(text(&format!("{a}/VernacularTitle")));
+    set(
+        "title",
+        title.map(|t| t.strip_suffix('.').map_or(t.clone(), str::to_string)),
+    );
+    // "Methods in molecular biology (Clifton, N.J.)": the place is not part of the name.
+    let journal = text(&format!("{a}/Journal/Title"));
+    set(
+        "container-title",
+        journal.map(|j| re!(r"\s*\([^()]*\)$").replace(&j, "").into()),
+    );
+    set("volume", text(&format!("{a}/Journal/JournalIssue/Volume")));
+    set("issue", text(&format!("{a}/Journal/JournalIssue/Issue")));
+    set(
+        "page",
+        text(&format!("{a}/Pagination/MedlinePgn")).map(|p| full_page_range(&p)),
+    );
+    set("ISSN", text(&format!("{a}/Journal/ISSN")));
+    set("PMID", text("MedlineCitation/PMID"));
+    set("PMCID", id("pmc"));
+    let elocation = at(a).and_then(|n| {
+        let doi = n
+            .children()
+            .find(|c| c.has_tag_name("ELocationID") && c.attribute("EIdType") == Some("doi"))?;
+        Some(xml_text(doi))
+    });
+    set("DOI", id("doi").or(elocation));
+    let abstract_: Vec<String> = at(&format!("{a}/Abstract"))
+        .into_iter()
+        .flat_map(|n| n.children().filter(|c| c.has_tag_name("AbstractText")))
+        .map(|n| match n.attribute("Label") {
+            Some(l) if l != "UNLABELLED" => format!("{l}: {}", xml_text(n)),
+            _ => xml_text(n),
+        })
+        .collect();
+    set(
+        "abstract",
+        (!abstract_.is_empty()).then(|| abstract_.join("\n\n")),
+    );
+    if let Some(list) = at(&format!("{a}/AuthorList")) {
+        let names: Vec<Json> = (list.children())
+            .filter(|n| n.has_tag_name("Author"))
+            .filter_map(|n| {
+                let part = |name: &str| {
+                    let c = n.children().find(|c| c.has_tag_name(name))?;
+                    Some(xml_text(c)).filter(|t| !t.is_empty())
+                };
+                let name = match part("CollectiveName") {
+                    Some(c) => Name::literal(&c),
+                    None => Name {
+                        family: part("LastName"),
+                        given: part("ForeName").or(part("Initials")),
+                        literal: None,
+                    },
+                };
+                serde_json::to_value(name).ok()
+            })
+            .collect();
+        let role = match list.attribute("Type") {
+            Some("editors") => "editor",
+            _ => "author",
+        };
+        v[role] = names.into();
+    }
+    if let Some(d) = at(&format!("{a}/Journal/JournalIssue/PubDate")) {
+        let part = |name: &str| Some(xml_text(d.children().find(|c| c.has_tag_name(name))?));
+        let year = part("Year")
+            .or_else(|| Some(re!(r"\d{4}").find(&part("MedlineDate")?)?.as_str().into()))
+            .and_then(|y| y.parse::<i64>().ok());
+        if let Some(y) = year {
+            let month = part("Month").and_then(|m| {
+                const MONTHS: [&str; 12] = [
+                    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                    "dec",
+                ];
+                let m = m.to_lowercase();
+                m.parse::<i64>().ok().or_else(|| {
+                    let i = MONTHS.iter().position(|x| m.starts_with(x))?;
+                    Some(i as i64 + 1)
+                })
+            });
+            let day = part("Day").and_then(|d| d.parse::<i64>().ok());
+            let parts: Vec<i64> = match (month, day) {
+                (Some(m), Some(d)) => vec![y, m, d],
+                (Some(m), None) => vec![y, m],
+                _ => vec![y],
+            };
+            v["issued"] = serde_json::json!({ "date-parts": [parts] });
+        }
+    }
+    Some(v)
+}
+
+/// All the text inside an XML element (titles can contain markup such as `<i>`), tidied.
+fn xml_text(n: roxmltree::Node) -> String {
+    collapse_ws(
+        &n.descendants()
+            .filter(|d| d.is_text())
+            .filter_map(|d| d.text())
+            .collect::<String>(),
+    )
+}
+
+/// "132-42" → "132-142": MEDLINE shortens the end of page ranges.
+fn full_page_range(p: &str) -> String {
+    match p.split_once('-') {
+        Some((a, b))
+            if b.len() < a.len()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            format!("{a}-{}{b}", &a[..a.len() - b.len()])
+        }
+        _ => p.into(),
+    }
+}
+
+// ---------------- ISBN ----------------
+
+/// Details for a book by ISBN-13: the Library of Congress catalogue, else Open Library.
+pub fn resolve_isbn(http: &Http, isbn: &str) -> Result<Resolved> {
+    let loc = format!(
+        "https://lx2.loc.gov/sru/lcdb?operation=searchRetrieve&version=1.1&maximumRecords=1&query=bath.ISBN%3D{isbn}"
+    );
+    let open_library =
+        format!("https://openlibrary.org/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data");
+    let mut errors = Vec::new();
+    let mut found = None;
+    match http.get(&loc, "application/xml") {
+        Ok(r) => {
+            found =
+                marc_csl(&String::from_utf8_lossy(&r.body)).map(|c| (c, "the Library of Congress"))
+        }
+        Err(e) => errors.push(format!("Library of Congress: {}", e.message)),
+    }
+    if found.is_none() {
+        match http.json(&open_library) {
+            Ok(v) => found = open_library_csl(&v, isbn).map(|c| (c, "Open Library")),
+            Err(e) => errors.push(format!("Open Library: {}", e.message)),
+        }
+    }
+    let Some((csl, source)) = found else {
+        return Err(match errors.len() {
+            2 => err!(Network, "ISBN {isbn}: {}", errors.join("; ")),
+            _ => err!(
+                NotFound,
+                "ISBN {isbn} not found in the Library of Congress or Open Library"
+            ),
+        });
+    };
+    let mut r = Resolved::default();
+    r.meta.apply_csl_json(&csl);
+    r.meta.csl.insert("ISBN".into(), isbn.into());
+    r.notes.push(format!("details from {source}"));
+    Ok(r)
+}
+
+/// CSL-JSON for the first record in a Library of Congress SRU reply (MARCXML).
+fn marc_csl(xml: &str) -> Option<Json> {
+    const MARC: &str = "http://www.loc.gov/MARC21/slim";
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let record = doc
+        .descendants()
+        .find(|n| n.has_tag_name((MARC, "record")))?;
+    let fields = |tag: &str| {
+        let tag = tag.to_string();
+        (record.children()).filter(move |n| {
+            n.has_tag_name((MARC, "datafield")) && n.attribute("tag") == Some(&tag)
+        })
+    };
+    let sub = |f: roxmltree::Node, code: &str| {
+        let s = f.children().find(|n| n.attribute("code") == Some(code))?;
+        Some(isbd_trim(&xml_text(s))).filter(|t| !t.is_empty())
+    };
+    let first = |tag: &str, code: &str| fields(tag).find_map(|f| sub(f, code));
+
+    let title = first("245", "a")?;
+    let mut v = serde_json::json!({ "type": "book" });
+    v["title"] = match first("245", "b") {
+        Some(sub) => format!("{title}: {sub}"),
+        None => title,
+    }
+    .into();
+    // Publication details: 264 with second indicator 1 (publication), else 260.
+    let publication =
+        (fields("264").find(|f| f.attribute("ind2") == Some("1"))).or_else(|| fields("260").next());
+    if let Some(p) = publication {
+        for (code, key) in [("a", "publisher-place"), ("b", "publisher")] {
+            if let Some(x) = sub(p, code) {
+                v[key] = x.into();
+            }
+        }
+        let year = sub(p, "c").and_then(|c| re!(r"\d{4}").find(&c)?.as_str().parse::<i64>().ok());
+        if let Some(y) = year {
+            v["issued"] = serde_json::json!({ "date-parts": [[y]] });
+        }
+    }
+    if let Some(e) = first("250", "a") {
+        v["edition"] = e.into();
+    }
+    let pages = first("300", "a").and_then(|x| {
+        let c = re!(r"(\d+)\s*(?:pages|p\b|leaves)").captures(&x)?;
+        Some(c[1].to_string())
+    });
+    if let Some(p) = pages {
+        v["number-of-pages"] = p.into();
+    }
+    if let Some(s) = first("490", "a").or_else(|| first("830", "a")) {
+        v["collection-title"] = s.into();
+    }
+    if let Some(lccn) = first("010", "a") {
+        v["URL"] = format!("https://lccn.loc.gov/{}", lccn.replace(' ', "")).into();
+    }
+
+    // People: 100/110 are the main author; 700/710 are other names, whose role is given by
+    // $e ("editor.") or $4 ("edt"). Without one, they are editors when the statement of
+    // responsibility says so ("edited by", "herausgegeben von") and there is no main author.
+    let main: Vec<Name> = (fields("100")
+        .filter_map(|f| sub(f, "a"))
+        .map(|a| Name::parse(&a)))
+    .chain(
+        fields("110")
+            .filter_map(|f| sub(f, "a"))
+            .map(|a| Name::literal(&a)),
+    )
+    .collect();
+    let statement = first("245", "c").unwrap_or_default().to_lowercase();
+    let edited = main.is_empty() && re!(r"\bedit|\beds?\b|herausg|hrsg").is_match(&statement);
+    let (mut authors, mut editors) = (main, Vec::new());
+    for f in fields("700").chain(fields("710")) {
+        let Some(a) = sub(f, "a").filter(|_| sub(f, "t").is_none()) else {
+            continue; // a name with $t refers to another work
+        };
+        let name = match f.attribute("tag") {
+            Some("710") => Name::literal(&a),
+            _ => Name::parse(&a),
+        };
+        let role: String = [sub(f, "e"), sub(f, "4")].into_iter().flatten().collect();
+        let role = role.to_lowercase();
+        if role.contains("edit") || role.contains("edt") || (role.is_empty() && edited) {
+            editors.push(name);
+        } else if role.is_empty() || role.contains("author") || role.contains("aut") {
+            authors.push(name);
+        }
+    }
+    for (key, names) in [("author", authors), ("editor", editors)] {
+        if !names.is_empty() {
+            v[key] = serde_json::to_value(names).ok()?;
+        }
+    }
+    Some(v)
+}
+
+/// Remove the punctuation library catalogues put between parts ("Deep learning /",
+/// "Goodfellow, Ian,", "[2016]"), but keep a full stop after an initial ("Ian J.").
+fn isbd_trim(s: &str) -> String {
+    let mut t = s
+        .trim()
+        .trim_end_matches([' ', '/', ':', ';', ',', '='])
+        .trim_end();
+    if let Some(rest) = t.strip_suffix('.') {
+        let last_word = rest.rsplit([' ', '.']).next().unwrap_or("");
+        if last_word.chars().count() > 1 {
+            t = rest;
+        }
+    }
+    t.trim_matches(['[', ']']).trim().to_string()
+}
+
+/// CSL-JSON from Open Library's books API reply.
+fn open_library_csl(v: &Json, isbn: &str) -> Option<Json> {
+    let b = v.get(format!("ISBN:{isbn}"))?;
+    let s = |k: &str| {
+        b.get(k)?
+            .as_str()
+            .map(collapse_ws)
+            .filter(|t| !t.is_empty())
+    };
+    let first_name = |k: &str| b.get(k)?.get(0)?.get("name")?.as_str().map(str::to_string);
+    let title = s("title")?;
+    let mut out = serde_json::json!({ "type": "book" });
+    out["title"] = match s("subtitle") {
+        Some(sub) => format!("{title}: {sub}"),
+        None => title,
+    }
+    .into();
+    let authors: Vec<Name> = (b
+        .get("authors")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(|a| a.get("name")?.as_str())
+    .map(Name::parse)
+    .collect();
+    if !authors.is_empty() {
+        out["author"] = serde_json::to_value(authors).ok()?;
+    }
+    for (from, key) in [
+        ("publishers", "publisher"),
+        ("publish_places", "publisher-place"),
+    ] {
+        if let Some(x) = first_name(from) {
+            out[key] = x.into();
+        }
+    }
+    let year = s("publish_date").and_then(|d| re!(r"\d{4}").find(&d)?.as_str().parse::<i64>().ok());
+    if let Some(y) = year {
+        out["issued"] = serde_json::json!({ "date-parts": [[y]] });
+    }
+    if let Some(n) = b.get("number_of_pages").and_then(Json::as_i64) {
+        out["number-of-pages"] = n.to_string().into();
+    }
+    if let Some(key) = s("key") {
+        out["URL"] = format!("https://openlibrary.org{key}").into();
+    }
+    Some(out)
+}
+
 // ---------------- arXiv ----------------
 
 /// Metadata for an arXiv id. If arXiv knows a published DOI, venue details come from it, but
@@ -865,5 +1248,134 @@ mod tests {
             "Something else entirely here",
             "Advances in prospect theory"
         ));
+    }
+
+    #[test]
+    fn pubmed_record() {
+        let xml = r#"<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID Version="1">31452104</PMID>
+<Article><Journal><ISSN IssnType="Electronic">1940-6029</ISSN><JournalIssue><Volume>2053</Volume>
+<PubDate><Year>2019</Year><Month>Jun</Month></PubDate></JournalIssue>
+<Title>Methods in molecular biology (Clifton, N.J.)</Title></Journal>
+<ArticleTitle>Docking with <i>Molegro</i>.</ArticleTitle><Pagination><MedlinePgn>149-67</MedlinePgn></Pagination>
+<Abstract><AbstractText Label="BACKGROUND">Why.</AbstractText><AbstractText Label="RESULTS">What.</AbstractText></Abstract>
+<AuthorList><Author><LastName>de Azevedo</LastName><ForeName>Walter F</ForeName></Author>
+<Author><CollectiveName>The Docking Group</CollectiveName></Author></AuthorList></Article></MedlineCitation>
+<PubmedData><ArticleIdList><ArticleId IdType="pubmed">31452104</ArticleId><ArticleId IdType="doi">10.1007/978-1-4939-9752-7_10</ArticleId>
+<ArticleId IdType="pmc">PMC123</ArticleId></ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"#;
+        let mut m = Meta::default();
+        m.apply_csl_json(&pubmed_csl(xml).unwrap());
+        assert_eq!(m.title, "Docking with Molegro");
+        assert_eq!(
+            m.container_title.as_deref(),
+            Some("Methods in molecular biology")
+        );
+        assert_eq!(m.csl_str("page").as_deref(), Some("149-167"));
+        assert_eq!(m.csl_str("PMID").as_deref(), Some("31452104"));
+        assert_eq!(m.csl_str("PMCID").as_deref(), Some("PMC123"));
+        assert_eq!(m.doi.as_deref(), Some("10.1007/978-1-4939-9752-7_10"));
+        assert_eq!(m.issued.unwrap().parts(), [2019, 6]);
+        assert_eq!(
+            m.abstract_.as_deref(),
+            Some("BACKGROUND: Why. RESULTS: What.")
+        );
+        assert_eq!(m.author[0].family.as_deref(), Some("de Azevedo"));
+        assert_eq!(m.author[1].literal.as_deref(), Some("The Docking Group"));
+        assert!(pubmed_csl("<PubmedArticleSet></PubmedArticleSet>").is_none());
+    }
+
+    fn marc(fields: &str) -> Meta {
+        let xml = format!(
+            r#"<zs:searchRetrieveResponse xmlns:zs="http://www.loc.gov/zing/srw/"><zs:records><zs:record><zs:recordData>
+<record xmlns="http://www.loc.gov/MARC21/slim">{fields}</record></zs:recordData></zs:record></zs:records></zs:searchRetrieveResponse>"#
+        );
+        let mut m = Meta::default();
+        m.apply_csl_json(&marc_csl(&xml).unwrap());
+        m
+    }
+
+    #[test]
+    fn catalogue_record() {
+        let m = marc(
+            r#"<datafield tag="010" ind1=" " ind2=" "><subfield code="a">  2016022992</subfield></datafield>
+<datafield tag="100" ind1="1" ind2=" "><subfield code="a">Goodfellow, Ian,</subfield><subfield code="e">author.</subfield></datafield>
+<datafield tag="245" ind1="1" ind2="0"><subfield code="a">Deep learning /</subfield><subfield code="c">Ian Goodfellow, Yoshua Bengio, and Aaron Courville.</subfield></datafield>
+<datafield tag="264" ind1=" " ind2="1"><subfield code="a">Cambridge, Massachusetts :</subfield><subfield code="b">The MIT Press,</subfield><subfield code="c">[2016]</subfield></datafield>
+<datafield tag="264" ind1=" " ind2="4"><subfield code="c">©2016</subfield></datafield>
+<datafield tag="300" ind1=" " ind2=" "><subfield code="a">xxii, 775 pages :</subfield></datafield>
+<datafield tag="490" ind1="1" ind2=" "><subfield code="a">Adaptive computation and machine learning</subfield></datafield>
+<datafield tag="700" ind1="1" ind2=" "><subfield code="a">Bengio, Yoshua,</subfield><subfield code="e">author.</subfield></datafield>
+<datafield tag="700" ind1="1" ind2=" "><subfield code="a">Courville, Aaron,</subfield><subfield code="e">author.</subfield></datafield>
+<datafield tag="700" ind1="1" ind2=" "><subfield code="a">Bach, Francis,</subfield><subfield code="e">series editor.</subfield></datafield>"#,
+        );
+        assert_eq!(m.csl_type, "book");
+        assert_eq!(m.title, "Deep learning");
+        let names: Vec<String> = m.author.iter().map(Name::display).collect();
+        assert_eq!(
+            names,
+            ["Ian Goodfellow", "Yoshua Bengio", "Aaron Courville"]
+        );
+        assert_eq!(m.editor.len(), 1);
+        assert_eq!(m.year(), Some(2016));
+        assert_eq!(m.csl_str("publisher").as_deref(), Some("The MIT Press"));
+        assert_eq!(
+            m.csl_str("publisher-place").as_deref(),
+            Some("Cambridge, Massachusetts")
+        );
+        assert_eq!(m.csl_str("number-of-pages").as_deref(), Some("775"));
+        assert_eq!(
+            m.csl_str("collection-title").as_deref(),
+            Some("Adaptive computation and machine learning")
+        );
+        assert_eq!(m.url.as_deref(), Some("https://lccn.loc.gov/2016022992"));
+    }
+
+    #[test]
+    fn catalogue_record_of_an_edited_book() {
+        let m = marc(
+            r#"<datafield tag="245" ind1="0" ind2="0"><subfield code="a">Freimaurer im 18. Jahrhundert /</subfield><subfield code="c">herausgegeben von Helmut Reinalter.</subfield></datafield>
+<datafield tag="250" ind1=" " ind2=" "><subfield code="a">1. Aufl.</subfield></datafield>
+<datafield tag="260" ind1=" " ind2=" "><subfield code="a">Frankfurt am Main :</subfield><subfield code="b">Suhrkamp,</subfield><subfield code="c">1983.</subfield></datafield>
+<datafield tag="300" ind1=" " ind2=" "><subfield code="a">403 p. ;</subfield></datafield>
+<datafield tag="700" ind1="1" ind2=" "><subfield code="a">Reinalter, Helmut,</subfield><subfield code="d">1943-</subfield></datafield>"#,
+        );
+        assert!(m.author.is_empty());
+        assert_eq!(m.editor[0].display(), "Helmut Reinalter");
+        assert_eq!(m.csl_str("edition").as_deref(), Some("1. Aufl"));
+        assert_eq!(m.csl_str("number-of-pages").as_deref(), Some("403"));
+        assert_eq!(m.year(), Some(1983));
+    }
+
+    #[test]
+    fn catalogue_punctuation() {
+        assert_eq!(isbd_trim("Goodfellow, Ian,"), "Goodfellow, Ian");
+        assert_eq!(isbd_trim("Smith, Ian J."), "Smith, Ian J.");
+        assert_eq!(isbd_trim("Deep learning /"), "Deep learning");
+        assert_eq!(isbd_trim("[2016]"), "2016");
+        assert_eq!(full_page_range("1132-42"), "1132-1142");
+        assert_eq!(full_page_range("e123"), "e123");
+    }
+
+    #[test]
+    fn open_library_record() {
+        let v = serde_json::json!({"ISBN:9780262510875": {
+            "title": "Structure and Interpretation of Computer Programs", "subtitle": "Second Edition",
+            "authors": [{"name": "Harold Abelson"}, {"name": "Gerald Jay Sussman"}],
+            "publishers": [{"name": "MIT Press"}], "publish_date": "July 25, 1996",
+            "number_of_pages": 657, "key": "/books/OL15495574M"}});
+        let mut m = Meta::default();
+        m.apply_csl_json(&open_library_csl(&v, "9780262510875").unwrap());
+        assert_eq!(
+            m.title,
+            "Structure and Interpretation of Computer Programs: Second Edition"
+        );
+        assert_eq!(m.author[1].family.as_deref(), Some("Sussman"));
+        assert_eq!(m.year(), Some(1996));
+        assert_eq!(
+            m.url.as_deref(),
+            Some("https://openlibrary.org/books/OL15495574M")
+        );
+        assert!(open_library_csl(&serde_json::json!({}), "9780262510875").is_none());
     }
 }

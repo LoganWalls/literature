@@ -23,9 +23,8 @@ pub fn base_key(meta: &Meta) -> String {
     // back to a short container (site/journal) name, else the domain ("en.wikipedia.org" →
     // "wikipedia").
     let short = |s: &&str| s.split_whitespace().count() < 3;
-    let author = meta
-        .author
-        .first()
+    let author = (meta.author.first())
+        .or(meta.editor.first())
         .filter(|a| a.family.is_some() || a.literal.as_deref().is_none_or(|l| short(&l)))
         .map(|a| slug(&a.short()))
         .filter(|s| !s.is_empty())

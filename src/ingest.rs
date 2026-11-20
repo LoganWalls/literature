@@ -114,6 +114,8 @@ fn known(lib: &Library, parsed: &Input) -> Result<Option<String>> {
     match parsed {
         Input::Doi(d) => lib.index.find("doi", d),
         Input::Arxiv { id, .. } => lib.index.find("arxiv", id),
+        Input::Pmid(p) => lib.index.find("pmid", p),
+        Input::Isbn(i) => lib.index.find("isbn", i),
         Input::Url(u) => Ok(ident::normalize_url(u)
             .map(|u| lib.index.find("url", &u))
             .transpose()?
@@ -136,7 +138,7 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
     let parsed = ident::detect(input).ok_or_else(|| {
         err!(
             InvalidInput,
-            "can't interpret '{input}': expected a DOI, arXiv id/URL, URL, or existing file"
+            "can't interpret '{input}': expected a DOI, arXiv id/URL, pmid:<id>, ISBN, URL, or existing file"
         )
     })?;
     // Already in the library? Answer without touching the network.
@@ -153,10 +155,12 @@ pub fn add(lib: &Library, input: &str, opts: &AddOptions) -> Result<AddResult> {
         (Input::File(_), Some(_)) => {
             return Err(err!(
                 InvalidInput,
-                "--file goes with a DOI, arXiv id or URL, not with a file"
+                "--file goes with an identifier or URL, not with a file"
             ))
         }
         (Input::Doi(d), f) => (remote::resolve_doi(&http, d)?, f.map(local).transpose()?),
+        (Input::Pmid(p), f) => (remote::resolve_pmid(&http, p)?, f.map(local).transpose()?),
+        (Input::Isbn(i), f) => (remote::resolve_isbn(&http, i)?, f.map(local).transpose()?),
         (Input::Arxiv { id, version }, f) => (
             remote::resolve_arxiv(&http, id, version.as_deref())?,
             f.map(local).transpose()?,
@@ -205,6 +209,7 @@ pub fn capture(lib: &Library, c: Capture) -> Result<AddResult> {
             (remote::resolve_arxiv(&http, &id, version.as_deref())?, pdf)
         }
         (Input::Doi(d), _, pdf) => (remote::resolve_doi(&http, &d)?, pdf),
+        (Input::Pmid(p), _, pdf) => (remote::resolve_pmid(&http, &p)?, pdf),
         (_, Some(html), pdf) => {
             let res = page::resolve_html(&http, &html, Some(url))?;
             if res.meta.stacks.kind == Kind::Paper {
@@ -319,7 +324,7 @@ fn finish(
     merge(lib, &key, original, res)
 }
 
-/// The item this duplicates: a paper by DOI, arXiv id or title, a web page by address, and
+/// The item this duplicates: a paper by DOI, arXiv id, PubMed id, ISBN or title, a web page by address, and
 /// anything by an identical file.
 fn find_existing(
     lib: &Library,
@@ -331,6 +336,9 @@ fn find_existing(
     if m.stacks.kind == Kind::Paper {
         let (doi, arxiv) = (m.doi.as_deref(), m.stacks.arxiv.as_deref());
         found = lib.index.find_paper(doi, arxiv, &m.title, m.year())?;
+        for (scheme, value) in m.catalogue_ids() {
+            found = found.or(lib.index.find(scheme, &value)?);
+        }
     } else {
         let urls = [m.url.as_deref(), Some(input)].into_iter().flatten();
         for url in urls.filter_map(ident::normalize_url) {

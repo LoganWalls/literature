@@ -113,7 +113,8 @@ impl Library {
         std::fs::read_to_string(self.path(key, file)).ok()
     }
 
-    /// Resolve what the user typed: a citekey, a DOI or arXiv id, or a unique key prefix.
+    /// Resolve what the user typed: a citekey, a DOI, arXiv id, PubMed id or ISBN, or a unique
+    /// key prefix.
     pub fn resolve_key(&self, s: &str) -> Result<String> {
         if self.exists(s) {
             return Ok(s.into());
@@ -121,6 +122,8 @@ impl Library {
         let by_id = match ident::detect(s) {
             Some(Input::Doi(d)) => self.index.find("doi", &d)?,
             Some(Input::Arxiv { id, .. }) => self.index.find("arxiv", &id)?,
+            Some(Input::Pmid(p)) => self.index.find("pmid", &p)?,
+            Some(Input::Isbn(i)) => self.index.find("isbn", &i)?,
             _ => None,
         };
         if let Some(key) = by_id {

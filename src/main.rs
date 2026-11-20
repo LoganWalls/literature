@@ -31,7 +31,7 @@ struct Cli {
 enum Cmd {
     /// Create a new library
     Init { path: Option<PathBuf> },
-    /// Add a paper (DOI, arXiv id/URL, paper URL, local PDF) or a web page (URL, saved HTML)
+    /// Add a paper (DOI, arXiv id/URL, pmid:<id>, paper URL, local PDF), a book (ISBN) or a web page (URL, saved HTML)
     Add(AddArgs),
     /// Store a file (or a fresh download of a URL) in an item, as a version or the primary original
     Attach {

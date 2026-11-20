@@ -1,4 +1,4 @@
-//! Recognizing and normalizing identifiers: DOIs, arXiv ids, URLs, titles.
+//! Recognizing and normalizing identifiers: DOIs, arXiv ids, PubMed ids, ISBNs, URLs, titles.
 
 use reqwest::Url;
 use std::path::PathBuf;
@@ -12,6 +12,9 @@ pub enum Input {
         id: String,
         version: Option<String>,
     },
+    Pmid(String),
+    /// As ISBN-13.
+    Isbn(String),
     Url(String),
     File(PathBuf),
 }
@@ -34,6 +37,12 @@ pub fn detect(input: &str) -> Option<Input> {
     }
     if let Some(d) = normalize_doi(s) {
         return Some(Input::Doi(d));
+    }
+    if let Some(p) = parse_pmid(s) {
+        return Some(Input::Pmid(p));
+    }
+    if let Some(i) = parse_isbn(s) {
+        return Some(Input::Isbn(i));
     }
     crate::util::is_http(s).then(|| Input::Url(s.into()))
 }
@@ -59,6 +68,67 @@ pub fn parse_arxiv(s: &str) -> Option<(String, Option<String>)> {
     let s = s.trim();
     let c = bare.captures(s).or_else(|| url.captures(s))?;
     Some((c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())))
+}
+
+/// A PubMed id: "pmid:31452104", "PMID 31452104", or a PubMed address.
+pub fn parse_pmid(s: &str) -> Option<String> {
+    let c = re!(
+        r"(?i)^(?:pmid:?\s*|https?://(?:pubmed\.ncbi\.nlm\.nih\.gov/|(?:www\.)?ncbi\.nlm\.nih\.gov/pubmed/))(\d{1,9})/?(?:[?#].*)?$"
+    )
+    .captures(s.trim())?;
+    Some(c[1].to_string())
+}
+
+/// An ISBN-10 or ISBN-13 with a valid check digit, with or without hyphens, spaces or an
+/// "ISBN" label, as ISBN-13.
+pub fn parse_isbn(s: &str) -> Option<String> {
+    let s = re!(r"(?i)^isbn(?:-1[03])?:?\s*").replace(s.trim(), "");
+    if !re!(r"^\d[\d\- ]{8,15}[\dXx]$").is_match(&s) {
+        return None;
+    }
+    let d: Vec<u32> = (s.chars())
+        .filter_map(|c| match c {
+            'X' | 'x' => Some(10),
+            c => c.to_digit(10),
+        })
+        .collect();
+    let isbn13 = |first12: &[u32]| {
+        let sum: u32 = (first12.iter().enumerate())
+            .map(|(i, x)| if i % 2 == 0 { *x } else { 3 * x })
+            .sum();
+        let digits: String = first12.iter().map(u32::to_string).collect();
+        format!("{digits}{}", (10 - sum % 10) % 10)
+    };
+    let only_last_x = d
+        .iter()
+        .position(|&x| x == 10)
+        .is_none_or(|i| i == 9 && d.len() == 10);
+    match d.len() {
+        10 if only_last_x => {
+            let sum: u32 = d.iter().enumerate().map(|(i, x)| (10 - i as u32) * x).sum();
+            sum.is_multiple_of(11)
+                .then(|| isbn13(&[&[9, 7, 8], &d[..9]].concat()))
+        }
+        13 if !d.contains(&10) && matches!(d[..3], [9, 7, 8] | [9, 7, 9]) => {
+            let isbn = isbn13(&d[..12]);
+            isbn.ends_with(&d[12].to_string()).then_some(isbn)
+        }
+        _ => None,
+    }
+}
+
+/// Every valid ISBN in a free-text field such as CSL's `ISBN`, as ISBN-13.
+pub fn isbns_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for isbn in re!(r"\d[\d\-]{8,16}[\dXx]")
+        .find_iter(text)
+        .filter_map(|m| parse_isbn(m.as_str()))
+    {
+        if !out.contains(&isbn) {
+            out.push(isbn);
+        }
+    }
+    out
 }
 
 /// arXiv's DOIs (`10.48550/arxiv.<id>`) map back to arXiv ids.
@@ -179,6 +249,44 @@ mod tests {
             Some(Input::Url(_))
         ));
         assert_eq!(detect("not an id"), None);
+        assert_eq!(
+            detect("https://pubmed.ncbi.nlm.nih.gov/31452104/"),
+            Some(Input::Pmid("31452104".into()))
+        );
+        assert_eq!(
+            detect("ISBN 0-262-51087-1"),
+            Some(Input::Isbn("9780262510875".into()))
+        );
+    }
+
+    #[test]
+    fn pubmed_ids() {
+        for s in [
+            "pmid:31452104",
+            "PMID 31452104",
+            "https://www.ncbi.nlm.nih.gov/pubmed/31452104",
+            "https://pubmed.ncbi.nlm.nih.gov/31452104/?from=x",
+        ] {
+            assert_eq!(parse_pmid(s).as_deref(), Some("31452104"), "{s}");
+        }
+        assert_eq!(parse_pmid("31452104"), None);
+        assert_eq!(parse_pmid("https://pubmed.ncbi.nlm.nih.gov/?term=x"), None);
+    }
+
+    #[test]
+    fn isbns() {
+        let p = |s| parse_isbn(s);
+        assert_eq!(p("978-0-262-03561-3").as_deref(), Some("9780262035613"));
+        assert_eq!(p("0262035618").as_deref(), Some("9780262035613"));
+        assert_eq!(p("isbn: 080442957X").as_deref(), Some("9780804429573"));
+        assert_eq!(p("0262035619"), None, "bad check digit");
+        assert_eq!(p("9780262035614"), None, "bad check digit");
+        assert_eq!(p("1234567890123"), None, "not 978/979");
+        assert_eq!(p("08044X957X"), None, "X only as the last digit");
+        assert_eq!(
+            isbns_in("9780521770590 (hbk.); 0-521-77924-3 9780521770590"),
+            ["9780521770590", "9780521779241"]
+        );
     }
 
     #[test]

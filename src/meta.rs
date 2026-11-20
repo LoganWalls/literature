@@ -288,6 +288,12 @@ const CSL_EXTRA: &[&str] = &[
     "publisher",
     "ISSN",
     "ISBN",
+    "PMID",
+    "PMCID",
+    "edition",
+    "publisher-place",
+    "number-of-pages",
+    "collection-title",
     "language",
 ];
 
@@ -326,6 +332,18 @@ impl Meta {
             toml::Value::Integer(i) => Some(i.to_string()),
             _ => None,
         }
+    }
+
+    /// PubMed id and ISBNs (as ISBN-13): identifiers besides the DOI and arXiv id that mark
+    /// the same paper or book.
+    pub fn catalogue_ids(&self) -> Vec<(&'static str, String)> {
+        let pmid = self.csl_str("PMID").map(|p| ("pmid", p));
+        let isbns = (self.csl_str("ISBN").as_deref())
+            .map(crate::ident::isbns_in)
+            .unwrap_or_default();
+        pmid.into_iter()
+            .chain(isbns.into_iter().map(|i| ("isbn", i)))
+            .collect()
     }
 
     /// A date stored in an untyped CSL field (e.g. `accessed`).

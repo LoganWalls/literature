@@ -23,6 +23,8 @@ be read; tell the user (`stacks doctor` lists all problems).
 ```sh
 stacks add 10.1371/journal.pone.0123456 --tag project/thesis --wait   # DOI
 stacks add 2610.29162 --wait                                           # arXiv id or URL
+stacks add pmid:31452104                                               # PubMed id or address
+stacks add 978-0-262-03561-3                                           # book by ISBN
 stacks add https://example.com/blog/post --tag topic/ai                 # web page (snapshot)
 stacks add ~/Downloads/paper.pdf                                        # local PDF (identifiers sniffed)
 stacks show <key>                     # metadata, files, outline with token counts per section
@@ -46,8 +48,8 @@ stacks tag add <key> status/read
   - A failed item's error is `conversion.error` in `stacks show <key>`. Retry with
     `stacks reconvert <key>` (or `stacks reconvert --failed`).
 - **Keys.** Citekeys look like `vaswani2017attention`. Commands also accept a unique prefix, a
-  DOI or an arXiv id in place of the key.
-- **Duplicates are detected on add**, by DOI, arXiv id, normalized title and year, the file
+  DOI, an arXiv id, a PubMed id (`pmid:<n>`) or an ISBN in place of the key.
+- **Duplicates are detected on add**, by DOI, arXiv id, PubMed id, ISBN, normalized title and year, the file
   itself, or (for web pages) normalized URL. A match reports `exists`, or `merged` when the new
   file was stored as another version of the existing item.
 - **Guessed metadata.** `needs_review: true` means the metadata was guessed, for example from a

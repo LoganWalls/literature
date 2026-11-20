@@ -89,6 +89,9 @@ pub fn bibtex(m: &Meta) -> String {
             csl("page").map(|p| re!(r"\s*[-–—]+\s*").replace_all(&p, "--").into_owned()),
         ),
         (publisher.0, publisher.1.as_deref().map(esc)),
+        ("address", csl("publisher-place").as_deref().map(esc)),
+        ("edition", csl("edition").as_deref().map(esc)),
+        ("series", csl("collection-title").as_deref().map(esc)),
         ("doi", m.doi.clone()),
     ]);
     if let Some(ax) = &m.stacks.arxiv {
