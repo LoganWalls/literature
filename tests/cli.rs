@@ -802,6 +802,27 @@ fn browser_capture() {
     assert_eq!(saved["item"]["title"], "jones 2021 gizmos");
     let pdf_key = saved["result"]["key"].as_str().unwrap().to_string();
 
+    // A paper whose page is its full text: the page is kept as a source and tried before the
+    // PDF. The fake converter's few words are not a full text, so the PDF is used.
+    let body = "<p>Paragraph of the paper.</p>".repeat(1000);
+    let html = format!(
+        "<html><head><meta name=\"citation_title\" content=\"Gadgets in Full\">\
+         <meta name=\"citation_author\" content=\"Lee, Kim\">\
+         <meta name=\"citation_publication_date\" content=\"2022\">\
+         <meta name=\"citation_fulltext_html_url\" content=\"https://gadgets.example.org/\">\
+         </head><body>{body}</body></html>"
+    );
+    let full: Vec<u8> = [PDF, b"% full text\n"].concat();
+    let (code, saved) = post(
+        "/api/capture",
+        json!({ "url": "https://gadgets.example.org", "html": html, "pdf": b64(&full) }),
+    );
+    assert_eq!(code, 200, "{saved}");
+    let full_key = saved["result"]["key"].as_str().unwrap().to_string();
+    let item = lib.join("items").join(&full_key);
+    assert!(item.join("source/page.html").is_file(), "{saved}");
+    assert!(item.join("original.pdf").is_file(), "{saved}");
+
     // Let the queued conversions finish before the library is deleted.
     for _ in 0..300 {
         let queue = ok(
@@ -814,6 +835,8 @@ fn browser_capture() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(text(&lib, &["read", &key]).contains("Widgets win."));
+    let show = ok(&lib, &["show", &full_key]);
+    assert_eq!(show["conversion"]["converter"], "pdf", "{show}");
 
     // Undo a save.
     let (code, removed) = post(&format!("/api/items/{pdf_key}/remove"), json!({}));

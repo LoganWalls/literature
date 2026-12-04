@@ -1,6 +1,7 @@
 //! `add` and `attach`: identify the input, dedup, fetch originals, write item folders.
 
 use crate::citekey;
+use crate::convert;
 use crate::error::Result;
 use crate::ident::{self, Input};
 use crate::library::{Library, META};
@@ -279,7 +280,9 @@ fn from_file(
     } else {
         // The file as saved: `local_original` may have replaced it with a snapshot.
         let html = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
-        let res = page::resolve_html(http, &html, url)?;
+        let mut res = page::resolve_html(http, &html, url)?;
+        // The page is already the original; don't store it twice.
+        res.fulltext_html = None;
         o.source = res.meta.url.clone().or(o.source);
         res
     };
@@ -379,6 +382,11 @@ fn create_item(
         }
         s
     });
+    let page = res.fulltext_html.take().filter(|_| source.is_none());
+    if page.is_some() {
+        res.notes
+            .push("kept the page as the paper's full text; it is converted before any PDF".into());
+    }
 
     let mut meta = res.meta;
     meta.key = match &opts.key {
@@ -409,7 +417,17 @@ fn create_item(
             Some(url),
         )
     });
-    for (path, bytes, role, label, source) in primary.into_iter().chain(source) {
+    let page = page.map(|(html, url)| {
+        let label = Some(convert::FULLTEXT_LABEL.into());
+        (
+            "source/page.html".into(),
+            html.into_bytes(),
+            Role::Source,
+            label,
+            Some(url),
+        )
+    });
+    for (path, bytes, role, label, source) in primary.into_iter().chain(source).chain(page) {
         atomic_write(&stage.join(&path), &bytes)?;
         meta.stacks.files.push(FileEntry {
             sha256: sha256(&bytes),

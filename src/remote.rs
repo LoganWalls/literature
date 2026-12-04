@@ -263,6 +263,9 @@ pub struct Resolved {
     pub pdf_urls: Vec<(String, String)>,
     /// How the metadata was found, for the user.
     pub notes: Vec<String>,
+    /// The paper's page, when it is the paper's full text: (html, url). Stored as a
+    /// structured source and converted before the PDF.
+    pub fulltext_html: Option<(String, String)>,
 }
 
 impl Resolved {

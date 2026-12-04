@@ -12,7 +12,7 @@ button.
 | Source of truth | **Folders on disk**, one per item. SQLite is a rebuildable index. |
 | Agent interface | CLI with JSON output (text for `read`, `note`, `export`, `guide`). The web UI is a thin layer over the same library code. |
 | Network | Fetch freely (Crossref, arXiv, Semantic Scholar, PubMed, Library of Congress, Open Library, DOI resolution, page downloads). All processing is local. |
-| Converted text | Prefer structured sources (arXiv HTML) over PDF OCR; fall back to the PDF converter. |
+| Converted text | Prefer structured sources (arXiv HTML, a paper's own full-text page) over PDF OCR; fall back to the PDF converter. |
 | IDs | Citekeys (`vaswani2017attention`) are the folder names: `{first author family}{year}{first significant title word}`, lowercased ASCII, with `a`, `b`, … on collisions. Web items without authors use the site name. `stacks rename` changes one. |
 | Metadata | One `meta.toml` per item: CSL-JSON field names plus a `[stacks]` table. One `DOI` (the published one when known). BibTeX and CSL-JSON are exports. |
 | Kinds | `paper` or `web` (web pages and social posts; the CSL `type` tells them apart). |
@@ -41,7 +41,7 @@ button.
       meta.toml                   # citation and app metadata (source of truth)
       original.pdf                # primary original (or original.html)
       versions/                   # other versions, e.g. after a duplicate merge
-      source/                     # structured source used for conversion (e.g. arxiv.html)
+      source/                     # structured source used for conversion (arxiv.html or page.html)
       content.md                  # markdown for reading and search (generated)
       images/                     # images referenced from content.md
       notes.md                    # notes (optional)
@@ -121,7 +121,9 @@ file.
    Semantic Scholar, Unpaywall when `[network] unpaywall_email` is set); web pages as a
    `monolith` single-file snapshot. `--file` supplies the original by hand (a PDF, or the HTML of
    a login-walled page saved from the browser).
-5. **Structured source** when there is one (arXiv HTML) goes to `source/`.
+5. **Structured source** when there is one goes to `source/`: arXiv HTML, or for a paper whose
+   page names itself in `citation_fulltext_html_url` and shows at least 15,000 characters of
+   text, the page itself (`source/page.html`, label `fulltext-html`).
 6. **Write** the folder with conversion `pending`, index it and start a worker. `--wait` blocks
    until the conversion finishes (`--timeout` seconds at most) and exits with 1 if it failed; the
    same flags work on `attach` and `reconvert`.
@@ -235,8 +237,9 @@ Converters are external commands with a fixed contract:
 They are set in `stacks.toml` (`[converters] pdf`, `html`, `timeout_secs`); a relative path with
 a `/` is relative to the library root. They get `STACKS_SOURCE_URL`, `STACKS_LIBRARY` and
 `STACKS_CONVERTER` in their environment; their output goes to
-`.stacks/logs/<key>.<converter>.log`. Order per item: structured source (arXiv HTML), then the
-primary original; if one fails the next is tried.
+`.stacks/logs/<key>.<converter>.log`. Order per item: structured source (arXiv HTML, a full-text
+page), then the primary original; if one fails the next is tried. A full-text page that converts
+to fewer than 1,500 words counts as failed (an abstract-only page), so the PDF is used.
 
 - `converters/mineru.sh` runs MinerU, pinned in `tools/mineru/` (a uv project with a lockfile),
   via `uv run --project $STACKS_MINERU_PROJECT --frozen` (the flake's dev shell sets it), or a

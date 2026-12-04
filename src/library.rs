@@ -173,7 +173,11 @@ impl Library {
             content.as_deref(),
             content
                 .as_deref()
-                .and_then(|c| crate::outline::figures(c, &self.dir(key)).into_iter().next())
+                .and_then(|c| {
+                    crate::outline::figures(c, &self.dir(key))
+                        .into_iter()
+                        .next()
+                })
                 .map(|f| f.path),
             &self.stamp(key),
         )

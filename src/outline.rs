@@ -148,8 +148,7 @@ pub fn figures(text: &str, dir: &Path) -> Vec<Figure> {
         if path.contains("://")
             || path.starts_with(['/', '#'])
             || out.iter().any(|f| f.path == path)
-            || imagesize::size(dir.join(&path))
-                .is_ok_and(|d| d.width.max(d.height) < MIN_FIGURE_PX)
+            || imagesize::size(dir.join(&path)).is_ok_and(|d| d.width.max(d.height) < MIN_FIGURE_PX)
         {
             continue;
         }
@@ -198,7 +197,10 @@ mod tests {
         std::fs::write(dir.path().join("images/badge.png"), png(83, 83)).unwrap();
         std::fs::write(dir.path().join("images/fig1.png"), png(640, 180)).unwrap();
         let doc = "# T\n![](images/badge.png)\n\n![](images/missing.png)\n\n![](images/fig1.png)\n";
-        let paths: Vec<String> = figures(doc, dir.path()).into_iter().map(|f| f.path).collect();
+        let paths: Vec<String> = figures(doc, dir.path())
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
         assert_eq!(paths, ["images/missing.png", "images/fig1.png"]);
     }
 

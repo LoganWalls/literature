@@ -24,9 +24,15 @@ pub struct Plan {
     pub input: String,
     /// Base for relative image links.
     pub base_url: Option<String>,
+    /// Fewer words than this means the input was not the full text (0: no minimum).
+    pub min_words: usize,
 }
 
-/// Conversion candidates, best first: structured sources (arXiv HTML), then the primary.
+/// A paper page kept as its full text, converted before the PDF.
+pub const FULLTEXT_LABEL: &str = "fulltext-html";
+
+/// Conversion candidates, best first: structured sources (arXiv HTML, a paper's full-text
+/// page), then the primary.
 pub fn plans(meta: &Meta) -> Vec<Plan> {
     let sources = meta
         .stacks
@@ -42,6 +48,11 @@ pub fn plans(meta: &Meta) -> Vec<Plan> {
             },
             input: f.path.clone(),
             base_url: f.source.clone(),
+            min_words: if f.label.as_deref() == Some(FULLTEXT_LABEL) {
+                1500
+            } else {
+                0
+            },
         })
         .collect();
     if let Some(f) = meta.primary() {
@@ -53,6 +64,7 @@ pub fn plans(meta: &Meta) -> Vec<Plan> {
             },
             input: f.path.clone(),
             base_url: f.source.clone().filter(|s| crate::util::is_http(s)),
+            min_words: 0,
         });
     }
     plans
@@ -165,6 +177,14 @@ fn run_plan(lib: &Library, meta: &Meta, plan: &Plan) -> Result<()> {
         };
         let (body, stored) = localize_images(&raw, &out, &images, plan.base_url.as_deref(), &http);
         let body = body[crate::outline::body_start(&body)..].trim_start();
+        let words = body.split_whitespace().count();
+        if words < plan.min_words {
+            return Err(err!(
+                Converter,
+                "{} gave only {words} words; it is probably not the full text",
+                plan.input
+            ));
+        }
         // Some extractors drop the document title; restore it so the outline has a root.
         let has_title = body.lines().any(|l| l.starts_with("# ")) || meta.title.is_empty();
         let title = if has_title {

@@ -152,6 +152,25 @@ impl Page {
         Some(url.ok()?.into())
     }
 
+    /// Does the page say it is the paper's full text (`citation_fulltext_html_url` naming
+    /// this page or its canonical address)?
+    fn is_own_fulltext(&self) -> bool {
+        let Some(full) = self.get(&["citation_fulltext_html_url"]) else {
+            return false;
+        };
+        let resolve = |u: &str| {
+            let url = reqwest::Url::parse(u).or_else(|_| reqwest::Url::parse(&self.base)?.join(u));
+            ident::normalize_url(url.ok()?.as_str())
+        };
+        let Some(full) = resolve(&full) else {
+            return false;
+        };
+        [Some(self.base.as_str()), self.canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|u| resolve(u).as_ref() == Some(&full))
+    }
+
     /// A scholarly page described by citation_* tags.
     pub fn paper(&self, url: &str) -> Resolved {
         let mut r = Resolved::default();
@@ -370,8 +389,15 @@ pub fn resolve_html(http: &Http, html: &str, url: Option<&str>) -> Result<Resolv
         r.pdf_urls.retain(|(u, _)| *u != p);
         r.pdf_urls.insert(0, (p, "publisher".into()));
     }
+    if page.is_own_fulltext() && visible_text_len(html) >= FULLTEXT_MIN_CHARS {
+        r.fulltext_html = Some((html.into(), base));
+    }
     Ok(r)
 }
+
+/// Visible text a page needs before it is kept as a paper's full text (about 2,500 words):
+/// publisher landing pages that only show the abstract stay below it.
+const FULLTEXT_MIN_CHARS: usize = 15_000;
 
 /// The URL recorded in a saved page: SingleFile header, Chrome/IE "saved from url=", monolith.
 pub fn saved_from_url(html: &str) -> Option<String> {
@@ -393,9 +419,14 @@ pub fn is_single_file(html: &str) -> bool {
 
 /// Did we get a login wall or JS shell instead of the content? (< 500 chars of text)
 pub fn looks_empty(html: &str) -> bool {
+    visible_text_len(html) < 500
+}
+
+/// Characters of text in the page body, leaving out scripts and styles.
+fn visible_text_len(html: &str) -> usize {
     let doc = Html::parse_document(html);
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else {
-        return true;
+        return 0;
     };
     let skip = Selector::parse("script, style, noscript").unwrap();
     let skipped: usize = body
@@ -404,7 +435,7 @@ pub fn looks_empty(html: &str) -> bool {
         .map(str::len)
         .sum();
     let total: usize = body.text().map(|t| t.trim().len()).sum();
-    total.saturating_sub(skipped) < 500
+    total.saturating_sub(skipped)
 }
 
 fn host(url: &str) -> Option<String> {
@@ -547,6 +578,33 @@ mod tests {
         assert_eq!(page.doi().as_deref(), Some("10.1234/abc"));
         assert_eq!(page.pdf_url().as_deref(), Some("https://ex.org/x.pdf"));
         assert_eq!(page.paper("").meta.author[0].given.as_deref(), Some("Jane"));
+    }
+
+    #[test]
+    fn full_text_page_is_kept_as_source() {
+        let page = |fulltext: &str, body: &str| {
+            format!(
+                r#"<html><head><meta name="citation_title" content="A Paper">
+<meta name="citation_author" content="Doe, Jane">
+<meta name="citation_pdf_url" content="/paper.pdf">{fulltext}</head><body>{body}</body></html>"#
+            )
+        };
+        let own = r#"<meta name="citation_fulltext_html_url" content="https://ex.org/">"#;
+        let other = r#"<meta name="citation_fulltext_html_url" content="https://ex.org/full">"#;
+        let long = "<p>word </p>".repeat(4000);
+        let http = Http::new(&crate::config::Config::default()).unwrap();
+        let kept = |html: &str| {
+            resolve_html(&http, html, Some("https://ex.org"))
+                .unwrap()
+                .fulltext_html
+                .is_some()
+        };
+        assert!(kept(&page(own, &long)));
+        // Another page holds the full text, or none is declared.
+        assert!(!kept(&page(other, &long)));
+        assert!(!kept(&page("", &long)));
+        // Declared, but only an abstract is visible (a paywall).
+        assert!(!kept(&page(own, "<p>Abstract only.</p>")));
     }
 
     #[test]
