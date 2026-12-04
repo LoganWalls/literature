@@ -650,10 +650,8 @@ fn web_ui_api() {
     let passage = &found["items"][0]["passages"][0];
     assert_eq!(passage["where"], "1 Introduction", "{found}");
     assert!(
-        passage["text"]
-            .as_str()
-            .unwrap()
-            .contains("\u{e000}Zorb\u{e001}lax"),
+        // The page marks the matched words; the server sends the passage as HTML.
+        passage["html"].as_str().unwrap().contains("Zorblax"),
         "{found}"
     );
     assert_eq!(

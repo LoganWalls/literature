@@ -519,19 +519,15 @@ fn mark(text: &str, terms: &Regex) -> String {
 fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Json> {
     const MAX: usize = 3;
     let mut out = Vec::new();
-    let around = |label: &str, section: Option<usize>, text: &str, at: usize, len: usize| {
-        json!({
-            "where": label, "section": section,
-            "text": mark(&excerpt(text, at, len), terms),
-        })
-    };
+    // The page marks the matched words itself, skipping math.
+    let around = |label: &str, section: Option<usize>, text: &str, from, at, len| json!({ "where": label, "section": section, "html": excerpt(text, from, at, len) });
     let abstract_ = lib.load(&hit.key).ok().and_then(|m| m.abstract_);
     for (label, text) in [
         ("Abstract", abstract_),
         ("Your notes", lib.read(&hit.key, NOTES)),
     ] {
         if let Some((text, m)) = text.as_deref().and_then(|t| Some((t, terms.find(t)?))) {
-            out.push(around(label, None, text, m.start(), m.len()));
+            out.push(around(label, None, text, 0, m.start(), m.len()));
         }
     }
     if let Some(text) = lib.read(&hit.key, CONTENT) {
@@ -556,25 +552,35 @@ fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Js
             .collect();
         ranked.sort_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
         let room = MAX.saturating_sub(out.len()).max(1);
+        let added = out.len() + room;
         let mut picked: Vec<usize> = Vec::new();
         for (_, i) in ranked {
-            if picked.len() >= room {
+            if out.len() >= added {
                 break;
             }
-            if picked
-                .iter()
-                .all(|&p| found[p].0.abs_diff(found[i].0) > 600)
-            {
-                picked.push(i);
-            }
-        }
-        picked.sort();
-        for i in picked {
             let (at, len, _) = found[i];
+            if picked.iter().any(|&p| found[p].0.abs_diff(at) <= 600) {
+                continue;
+            }
             let sec = sections.iter().rev().find(|s| s.span.start <= at);
+            // The title heading's passage repeats the title, which the card already shows.
+            if sec.is_some_and(|s| same_title(&s.heading, &hit.title)) {
+                continue;
+            }
             let label = sec.map_or("Text", |s| s.heading.as_str());
-            out.push(around(label, sec.map(|s| s.ord), &text, at, len));
+            let p = around(label, sec.map(|s| s.ord), &text, start, at, len);
+            // The paper's own abstract section often repeats the stored abstract.
+            if out.iter().any(|o| near_copy(&o["html"], &p["html"])) {
+                continue;
+            }
+            picked.push(i);
+            out.push(p);
         }
+        // Keep the full-text passages in reading order.
+        let first = added - room;
+        let mut tail: Vec<(usize, Json)> = picked.into_iter().zip(out.drain(first..)).collect();
+        tail.sort_by_key(|t| t.0);
+        out.extend(tail.into_iter().map(|t| t.1));
     }
     if out.is_empty() {
         if let Some(s) = &hit.snippet {
@@ -584,16 +590,49 @@ fn passages(lib: &Library, hit: &Hit, terms: &Regex, words: &[String]) -> Vec<Js
     out
 }
 
-/// About 250 bytes of `text` around `at..at+len`, cut at word boundaries, markdown removed.
-fn excerpt(text: &str, at: usize, len: usize) -> String {
-    let (mut a, mut b) = (at.saturating_sub(90), (at + len + 160).min(text.len()));
+/// Whether a heading is the item's title (ignoring case, punctuation and a subtitle).
+fn same_title(heading: &str, title: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let (h, t) = (norm(heading), norm(title));
+    let short = h.len().min(t.len());
+    short >= 10 && (h.starts_with(&t) || t.starts_with(&h) || h.ends_with(&t))
+}
+
+/// Whether two passages share most of their words (one is a reworded copy of the other).
+fn near_copy(a: &Json, b: &Json) -> bool {
+    let words = |v: &Json| -> BTreeSet<String> {
+        re!(r"<[^>]*>")
+            .replace_all(v.as_str().unwrap_or_default(), " ")
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let (a, b) = (words(a), words(b));
+    let small = a.len().min(b.len());
+    small > 0 && a.intersection(&b).count() * 10 >= small * 6
+}
+
+/// About 250 bytes of `text` around `at..at+len` as inline HTML, starting no earlier than
+/// `from`. It is cut at word boundaries but never inside a math span or an HTML tag, so both
+/// render as they do in the reader. Headings, tables, images and links flatten to their text.
+fn excerpt(text: &str, from: usize, at: usize, len: usize) -> String {
+    let (mut a, mut b) = (
+        at.saturating_sub(90).max(from),
+        (at + len + 160).min(text.len()),
+    );
     while !text.is_char_boundary(a) {
         a -= 1;
     }
     while !text.is_char_boundary(b) {
         b += 1;
     }
-    if a > 0 {
+    if a > from {
         a += text[a..at].find(char::is_whitespace).unwrap_or(0);
     }
     if b < text.len() {
@@ -603,14 +642,81 @@ fn excerpt(text: &str, at: usize, len: usize) -> String {
                 .rfind(char::is_whitespace)
                 .unwrap_or(b - at - len);
     }
-    let s = re!(r"!\[[^\]]*\]\([^)]*\)").replace_all(&text[a..b], " ");
-    let s = re!(r"\[([^\]]*)\]\([^)]*\)").replace_all(&s, "$1");
-    let s = collapse_ws(&s.replace(['#', '*', '|', '`'], " "));
+    // Widen to whole math spans and tags, looking within the surrounding paragraphs.
+    let lo = text[from..a].rfind("\n\n").map_or(from, |i| from + i);
+    let hi = text[b..].find("\n\n").map_or(text.len(), |i| b + i);
+    // Spans much longer than the excerpt are never widened to: a long formula is skipped when
+    // the match is outside it, and long bold just loses its marks (below). Only real tag names
+    // count as tags, so "x < y ... z > w" in prose is left alone.
+    const LONG_MATH: usize = 400;
+    const LONG: usize = 150;
+    let spans = re!(r"\$\$[^$]+\$\$|\$[^$\n]+\$|</?[a-zA-Z][^<>\n]*>|\*\*[^*\n]+\*\*");
+    for m in spans.find_iter(&text[lo..hi]) {
+        let (s, e) = (lo + m.start(), lo + m.end());
+        let long = e - s
+            > if m.as_str().starts_with('$') {
+                LONG_MATH
+            } else {
+                LONG
+            };
+        if s < a && a < e {
+            if !long {
+                a = s;
+            } else if e <= at && m.as_str().starts_with('$') {
+                a = e;
+            }
+        }
+        if s < b && b < e {
+            if !long {
+                b = e;
+            } else if s >= at + len && m.as_str().starts_with('$') {
+                b = s;
+            }
+        }
+    }
+    let md = re!(r"!\[[^\]]*\]\([^)]*\)").replace_all(&text[a..b], " ");
+    // Heading marks, table rules and table pipes, which would otherwise show as text once the
+    // lines are joined into one paragraph.
+    let md = re!(r"(?m)^[ \t]*#+[ \t]+").replace_all(&md, "");
+    let md = re!(r"(?m)^[ \t]*\|?[ \t:|-]*-[ \t:|-]*$").replace_all(&md, "");
+    let md =
+        re!(r"(?m)^[ \t]*\|(.*)$").replace_all(&md, |c: &regex::Captures| c[1].replace('|', " "));
+    // Equation numbers only work in display math, which excerpts show inline.
+    let md = re!(r"\s*\\(?:tag\*?|label)\s*\{[^{}]*\}").replace_all(&md, "");
+    // Bold cut off by the excerpt would show as a stray `**`: the first paragraph can only
+    // have lost its opening one, later ones their closing one.
+    let md: Vec<String> = md
+        .split("\n\n")
+        .enumerate()
+        .map(|(n, p)| {
+            if p.matches("**").count() % 2 == 0 {
+                return p.to_string();
+            }
+            let i = if n == 0 { p.find("**") } else { p.rfind("**") }.unwrap_or(0);
+            format!("{}{}", &p[..i], &p[i + 2..])
+        })
+        .collect();
+    let md = collapse_ws(&md.join("\n\n"));
+    let md = re!(r" ([,.;:)])").replace_all(&md, "$1");
     let (pre, post) = (
-        if a > 0 { "… " } else { "" },
+        if a > from { "… " } else { "" },
         if b < text.len() { " …" } else { "" },
     );
-    format!("{pre}{s}{post}")
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, outline::markdown(&format!("{pre}{md}{post}")));
+    ammonia::Builder::default()
+        .tags(
+            [
+                "b", "strong", "i", "em", "sup", "sub", "code", "span", "del", "s", "u", "small",
+            ]
+            .into(),
+        )
+        // Display math shows inline here; only `math` and `math-inline` survive.
+        .add_allowed_classes("span", ["math", "math-inline"])
+        .clean(&html)
+        .to_string()
+        .trim()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -904,11 +1010,51 @@ mod tests {
     fn excerpts() {
         let text = format!("{} needle {}", "word ".repeat(60), "tail ".repeat(60));
         let at = text.find("needle").unwrap();
-        let e = excerpt(&text, at, 6);
+        let e = excerpt(&text, 0, at, 6);
         assert!(
             e.starts_with("… word") && e.ends_with("tail …") && e.contains(" needle "),
             "{e}"
         );
         assert!(e.len() < 300);
+
+        let text = "+++\nyear = 2025\n+++\n# Title\nSydney Levine <strong><sup>1,2</sup></strong> , Matija &amp; Tan";
+        let from = body_start(text);
+        let at = text.find("Levine").unwrap();
+        let e = excerpt(text, from, at, 6);
+        assert_eq!(
+            e,
+            "Title Sydney Levine <strong><sup>1,2</sup></strong>, Matija &amp; Tan"
+        );
+
+        // Math and tags near the cut are kept whole; headings and tables flatten.
+        let text = format!(
+            "{}\n\n## Results\nscore $\\mathrm{{DepAl}}_{{\\alpha}} = 0.42 \\tag{{6}}$ for the **needle** <sup>7</sup> end.**\n\n**Next para\n\n| a | b |\n|---|---|\n| c | d |",
+            "word ".repeat(10)
+        );
+        let at = text.find("needle").unwrap();
+        let e = excerpt(&text, 0, at, 6);
+        assert_eq!(
+            e,
+            r#"… word word word Results score <span class="math math-inline">\mathrm{DepAl}_{\alpha} = 0.42</span> for the <strong>needle</strong> <sup>7</sup> end. Next para a b c d"#
+        );
+    }
+
+    #[test]
+    fn duplicates() {
+        assert!(same_title(
+            "GETTING ALIGNED ON REPRESENTATIONAL ALIGNMENT",
+            "Getting aligned on representational alignment"
+        ));
+        assert!(!same_title(
+            "Introduction",
+            "Getting aligned on representational alignment"
+        ));
+        let a = json!("the study of representational alignment are at the heart of research in cognitive science");
+        let b = json!("the study of representational alignment are at the heart of research in contemporary cognitive science");
+        assert!(near_copy(&a, &b));
+        assert!(!near_copy(
+            &a,
+            &json!("loopholes provide a unique window into cooperation")
+        ));
     }
 }

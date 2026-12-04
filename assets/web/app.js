@@ -127,7 +127,8 @@ async function showSearch(query, mine) {
   document.title = 'Search · Stacks';
   const hl = words(query);
   const hit = (c, p) => {
-    const inner = `<span class="hit-where">${esc(p.where)}</span> ${marked(p.text)}`;
+    // Passages from the text arrive as cleaned HTML (marked below); the index's fallback as text.
+    const inner = `<span class="hit-where">${esc(p.where)}</span> ${p.html != null ? `<span class="snip">${p.html}</span>` : marked(p.text)}`;
     return p.section ? `<a class="hit" href="${href({ read: c.key, s: p.section, hl })}">${inner}</a>` : `<span class="hit">${inner}</span>`;
   };
   main.innerHTML = `<div class="results"><p class="count">${plural(r.count, 'result')}</p>${
@@ -137,6 +138,8 @@ async function showSearch(query, mine) {
       <p class="by">${byline(c)}${c.venue ? ', ' + esc(c.venue) : ''}</p>
       ${(c.passages || []).map((p) => hit(c, p)).join('')}</div></div>`).join('')
     || '<p class="none">Nothing matches. Try fewer words, or remove a #tag.</p>'}</div>`;
+  main.querySelectorAll('.snip').forEach((el) => highlight(el, hl));
+  typeset(main);
 }
 
 // The row under the search box: tag suggestions while typing a #tag, otherwise the tags.
