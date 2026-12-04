@@ -291,7 +291,58 @@ pub fn clean_arxiv_html(html: &str) -> String {
         };
         format!("<h{level}{}>{inner}</h{level}>", &c[2])
     });
-    simplify_drawn_math(&html)
+    span_tables(&simplify_drawn_math(&html))
+}
+
+/// LaTeXML writes a tabular inside a box (`\resizebox`, `\parbox`, a minipage) as spans with
+/// table classes (`span.ltx_tabular` > `span.ltx_tr` > `span.ltx_td`), which extractors read
+/// as running text. Make them real table elements.
+fn span_tables(html: &str) -> String {
+    let tags = re!(r"<span\b[^>]*>|</span>");
+    let class = re!(r#"\bclass="([^"]*)""#);
+    let (mut out, mut copied) = (String::new(), 0);
+    // What each open span became: a table element's name, or None for a plain span.
+    let mut open: Vec<Option<&str>> = Vec::new();
+    for m in tags.find_iter(html) {
+        let tag = m.as_str();
+        let name = if tag == "</span>" {
+            open.pop().flatten()
+        } else {
+            let classes = class
+                .captures(tag)
+                .map_or("", |c| c.get(1).unwrap().as_str());
+            let has = |c: &str| classes.split_whitespace().any(|x| x == c);
+            let in_table = open.iter().any(Option::is_some);
+            let name = if has("ltx_tabular") {
+                Some("table")
+            } else if !in_table {
+                None
+            } else if has("ltx_thead") {
+                Some("thead")
+            } else if has("ltx_tbody") {
+                Some("tbody")
+            } else if has("ltx_tfoot") {
+                Some("tfoot")
+            } else if has("ltx_tr") {
+                Some("tr")
+            } else if has("ltx_td") {
+                Some(if has("ltx_th") { "th" } else { "td" })
+            } else {
+                None
+            };
+            open.push(name);
+            name
+        };
+        let Some(name) = name else { continue };
+        out += &html[copied..m.start()];
+        out += &if tag == "</span>" {
+            format!("</{name}>")
+        } else {
+            format!("<{name}{}", &tag["<span".len()..])
+        };
+        copied = m.end();
+    }
+    out + &html[copied..]
 }
 
 /// `clean_arxiv_html` writes math in headings as `$tex$` text, which extractors then escape
@@ -637,6 +688,15 @@ mod tests {
             "{out}"
         );
         assert!(out.contains(r#"<img src="x/fig.svg" alt="">"#), "{out}");
+    }
+
+    #[test]
+    fn arxiv_span_tables_become_tables() {
+        let html = r#"<p><span class="ltx_text">x</span><span id="t" class="ltx_tabular ltx_align_middle"><span class="ltx_tbody"><span class="ltx_tr"><span class="ltx_td ltx_th ltx_th_column"><span class="ltx_p">Coding</span></span><span class="ltx_td" colspan="2">a</span></span></span></span></p>"#;
+        assert_eq!(
+            clean_arxiv_html(html),
+            r#"<p><span class="ltx_text">x</span><table id="t" class="ltx_tabular ltx_align_middle"><tbody class="ltx_tbody"><tr class="ltx_tr"><th class="ltx_td ltx_th ltx_th_column"><span class="ltx_p">Coding</span></th><td class="ltx_td" colspan="2">a</td></tr></tbody></table></p>"#
+        );
     }
 
     #[test]

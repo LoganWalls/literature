@@ -245,7 +245,8 @@ primary original; if one fails the next is tried.
 - `converters/defuddle.sh` runs a pinned Defuddle through `npx`. It also converts arXiv HTML,
   which stacks first cleans up (`<object>` SVG figures become `<img>`, math and links in
   headings are unwrapped, the abstract heading becomes an h2, and equations whose TeX holds
-  LaTeXML's TikZ internals are rebuilt with the labeled braces as `\underbrace`). Afterwards
+  LaTeXML's TikZ internals are rebuilt with the labeled braces as `\underbrace`, and tables
+  LaTeXML wrote as spans become real table elements). Afterwards
   it undoes the markdown escaping Defuddle applies to the TeX in headings.
 - After any converter, stacks copies or downloads every referenced image into `images/` (also
   `data:` URIs) and rewrites the links, restores a `# Title` heading the extractor dropped, and
