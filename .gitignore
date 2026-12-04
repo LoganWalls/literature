@@ -1,3 +1,4 @@
 /target
 /tools/mineru/.venv
 /tests/fixtures/private/
+/old_library

@@ -5,6 +5,8 @@ index makes them searchable; a CLI with JSON output is the interface for agents,
 and a Chrome button are the interface for people. [docs/DESIGN.md](docs/DESIGN.md) describes how
 it works.
 
+![The home page: papers you are reading and your to-read list](docs/screenshots/home.png)
+
 ## Setup
 
 ```bash
@@ -24,14 +26,36 @@ stored and images stay remote).
 
 ## Use
 
+```bash
+stacks add 10.48550/arXiv.1706.03762 -t status/to-read   # a DOI, with a tag
+stacks add https://arxiv.org/abs/1810.04805                # an arXiv id or URL
+stacks add pmid:<id>                                        # a PubMed id
+stacks add 9780262039246                                    # a book, by ISBN
+stacks add paper.pdf                                        # a local PDF or saved HTML page
+stacks add https://example.org/post                         # a paper's page or any web page
+stacks search attention softmax --tag status/to-read
+```
+
+`add` returns at once; a background worker turns each PDF or page into searchable markdown
+(for arXiv papers it uses arXiv's HTML version when there is one, and the PDF otherwise).
+Commands print JSON. `stacks --help` lists the rest: tags, notes, metadata, BibTeX and CSL-JSON
+export, and more.
+
 Agents: [skills/stacks/AGENTS.md](skills/stacks/AGENTS.md) is the guide (also `stacks guide`).
 For Claude Code, install the skill with `cp -r skills/stacks ~/.claude/skills/`.
 
-People: `stacks serve` opens the library at http://127.0.0.1:7878: what you are reading, your
+People: `stacks serve` serves the library at http://127.0.0.1:7878: what you are reading, your
 to-read list and your collections (tags under `collection/`). Selecting an item shows its
 abstract, notes and publication details, and lets you change its reading status, tags and notes.
+
+![An item's details: abstract, reading status and notes](docs/screenshots/details.png)
+
 Search covers the full text as you type and accepts `#tags`; a result opens the built-in reader
 at the matching passage.
+
+![Full-text search results with matching passages](docs/screenshots/search.png)
+
+![The reader, with the paper's outline on the left](docs/screenshots/reader.png)
 
 The web page has no login. To use it from your phone, set `[web] bind = "0.0.0.0:7878"` in
 `stacks.toml` (or pass `--bind`) on a network you trust, such as Tailscale. The server only
