@@ -244,7 +244,9 @@ primary original; if one fails the next is tried.
   find MinerU.
 - `converters/defuddle.sh` runs a pinned Defuddle through `npx`. It also converts arXiv HTML,
   which stacks first cleans up (`<object>` SVG figures become `<img>`, math and links in
-  headings are unwrapped, the abstract heading becomes an h2).
+  headings are unwrapped, the abstract heading becomes an h2, and equations whose TeX holds
+  LaTeXML's TikZ internals are rebuilt with the labeled braces as `\underbrace`). Afterwards
+  it undoes the markdown escaping Defuddle applies to the TeX in headings.
 - After any converter, stacks copies or downloads every referenced image into `images/` (also
   `data:` URIs) and rewrites the links, restores a `# Title` heading the extractor dropped, and
   prepends a small TOML (`+++`) frontmatter (citekey, title, authors, year, source). When
@@ -308,7 +310,11 @@ with its own `Library`; each re-syncs the index from disk at most every 2 s.
   query terms from the abstract, notes and `content.md` and labelled with their section; a
   passage opens the reader at that section.
 - **Reader**: `content.md` rendered with `pulldown-cmark` and sanitized with `ammonia`;
-  headings get `id="s<outline ordinal>"`; math is typeset in the browser with KaTeX.
+  headings get `id="s<outline ordinal>"`; math (in the text and the section list) is typeset
+  in the browser with KaTeX, after `assets/web/tex.js` rewrites TeX that LaTeX accepts and
+  KaTeX does not (`\color[rgb]{…}`, a repeated `\tag`, `\hdots`, `\pagecolor`).
+  `node tools/check-math.js` typesets every equation in the library the same way (against a
+  running `stacks serve`) and lists the ones that fail, grouped by error.
 - The server binds to `[web] bind` (default 127.0.0.1:7878) or `--bind`.
 - Not in the UI (CLI only): editing metadata, choosing the cover, adding items other than
   through the browser button.

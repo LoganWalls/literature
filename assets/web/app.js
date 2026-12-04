@@ -5,6 +5,8 @@
 'use strict';
 
 const $ = (s, root = document) => root.querySelector(s);
+// A heading from the outline, with its `$tex$` marked for typesetting like the document's math.
+const headingHtml = (s) => esc(s).replace(/\$([^$]+)\$/g, '<span class="math math-inline">$1</span>');
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // The server wraps matched terms in private-use characters.
 const marked = (s) => esc(s).replace(/\uE000/g, '<mark>').replace(/\uE001/g, '</mark>');
@@ -326,7 +328,7 @@ async function showReader(r, mine) {
     <div class="readbar"><a class="btn quiet" href="${href({ q: lastList })}">Back</a><button type="button" class="btn quiet" id="toc-btn" aria-expanded="false">Contents</button>
       <span class="grow"></span><a class="btn quiet" id="details" href="#">Details</a></div>
     <div class="read-layout">
-      <nav class="toc" aria-label="Contents">${doc.outline.map((s) => `<button type="button" class="l${s.level}" data-ord="${s.ord}">${esc(s.heading)}</button>`).join('')}</nav>
+      <nav class="toc" aria-label="Contents">${doc.outline.map((s) => `<button type="button" class="l${s.level}" data-ord="${s.ord}">${headingHtml(s.heading)}</button>`).join('')}</nav>
       <article class="reader">${doc.html}</article>
     </div>`;
   const art = $('.reader');
@@ -338,6 +340,7 @@ async function showReader(r, mine) {
   const place = () => { aim(r, true); if (y != null) scrollTo(0, y); };
   place();
   // Typesetting changes line heights, so find the target again afterwards.
+  typeset($('.toc'));
   typeset(art)?.then(() => { if (mine === seq && (r.s || y != null)) place(); });
 }
 
@@ -393,7 +396,8 @@ function typeset(root) {
     document.head.append(Object.assign(document.createElement('script'), { src: KATEX + '.js', onload: ok, onerror: fail }));
   });
   return katexReady.then(() => spans.forEach((el) => {
-    try { window.katex.render(el.textContent, el, { displayMode: el.classList.contains('math-display'), throwOnError: false }); } catch { /* leave the TeX */ }
+    const opts = { displayMode: el.classList.contains('math-display'), throwOnError: false, macros: { ...TEX_MACROS } };
+    try { window.katex.render(texForKatex(el.textContent), el, opts); } catch { /* leave the TeX */ }
   })).catch(() => { katexReady = null; });
 }
 

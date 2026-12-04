@@ -276,6 +276,10 @@ fn asset(name: &str) -> Result<Reply> {
     let (ctype, text) = match name {
         "index.html" => ("text/html; charset=utf-8", INDEX_HTML),
         "app.js" => ("text/javascript; charset=utf-8", APP_JS),
+        "tex.js" => (
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/web/tex.js"),
+        ),
         "style.css" => (
             "text/css; charset=utf-8",
             include_str!("../assets/web/style.css"),

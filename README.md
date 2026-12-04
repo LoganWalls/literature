@@ -68,4 +68,5 @@ PDFs from publisher sites as you; it only acts when you click it.
 ```bash
 cargo test        # offline; integration tests use fake converters
 cargo clippy --all-targets -- -D warnings
+node tools/check-math.js   # with `stacks serve` running: list equations KaTeX cannot typeset
 ```

@@ -158,6 +158,11 @@ fn run_plan(lib: &Library, meta: &Meta, plan: &Plan) -> Result<()> {
             return Err(err!(Converter, "converter produced empty markdown"));
         }
         let http = Http::new(&lib.config)?;
+        let raw = if plan.converter == "arxiv-html" {
+            unescape_heading_math(&raw)
+        } else {
+            raw
+        };
         let (body, stored) = localize_images(&raw, &out, &images, plan.base_url.as_deref(), &http);
         let body = body[crate::outline::body_start(&body)..].trim_start();
         // Some extractors drop the document title; restore it so the outline has a root.
@@ -286,7 +291,122 @@ pub fn clean_arxiv_html(html: &str) -> String {
         };
         format!("<h{level}{}>{inner}</h{level}>", &c[2])
     });
-    html.into_owned()
+    simplify_drawn_math(&html)
+}
+
+/// `clean_arxiv_html` writes math in headings as `$tex$` text, which extractors then escape
+/// as markdown (`$\\mathcal{V}\_{1}$`); undo that inside the `$…$` of heading lines.
+fn unescape_heading_math(md: &str) -> String {
+    let heading = re!(r"(?m)^#{1,6} .*$");
+    heading
+        .replace_all(md, |h: &Captures| {
+            re!(r"\$[^$]+\$")
+                .replace_all(&h[0], |m: &Captures| {
+                    re!(r"\\([!-/:-@\[-`{-~])")
+                        .replace_all(&m[0], "$1")
+                        .into_owned()
+                })
+                .into_owned()
+        })
+        .into_owned()
+}
+
+/// LaTeXML turns TikZ drawn inside an equation (such as a labeled brace under a term) into TeX
+/// of its own internals (`\pgfpicture`, `\lxSVG@…`) that no typesetter reads, and nests each
+/// stacked term as an equation of its own, which extractors then repeat after the equation.
+/// Each such equation is rebuilt from its TeX alone, with the stacks read as `\underbrace`;
+/// one whose TeX still has a drawing in it afterwards is left as it was.
+fn simplify_drawn_math(html: &str) -> String {
+    let tags = re!(r"<math\b[^>]*>|</math>");
+    let annotation = re!(r#"(?s)<annotation encoding="application/x-tex">(.*?)</annotation>"#);
+    let alttext = re!(r#"\balttext="[^"]*""#);
+    let (mut out, mut copied, mut depth, mut start) = (String::new(), 0, 0, 0);
+    for m in tags.find_iter(html) {
+        if m.as_str() != "</math>" {
+            if depth == 0 {
+                start = m.start();
+            }
+            depth += 1;
+            continue;
+        }
+        depth -= 1;
+        if depth != 0 {
+            continue;
+        }
+        let element = &html[start..m.end()];
+        // The outer equation's own TeX is its last annotation; nested ones come first.
+        let Some(tex) = annotation
+            .captures_iter(element)
+            .last()
+            .map(|c| c[1].to_string())
+        else {
+            continue;
+        };
+        if !tex.contains(r"\pgfpicture") {
+            continue;
+        }
+        let tex = underbraces(&tex);
+        if tex.contains(r"\pgfpicture") {
+            continue;
+        }
+        let open = tags.find(element).unwrap().as_str();
+        let open = alttext.replace(open, |_: &Captures| format!(r#"alttext="{tex}""#));
+        out += &html[copied..start];
+        out += &format!(
+            r#"{open}<semantics><mrow></mrow><annotation encoding="application/x-tex">{tex}</annotation></semantics></math>"#
+        );
+        copied = m.end();
+    }
+    out += &html[copied..];
+    out
+}
+
+/// `\mathop{\vtop{\hbox{$term$} … \pgfpicture…\endpgfpicture … \hbox{label}}}`, LaTeXML's
+/// form of a drawing between a term and its label, becomes `\underbrace{term}_{label}`.
+fn underbraces(tex: &str) -> String {
+    const START: &str = r"\mathop{\vtop{";
+    let (mut out, mut rest) = (String::new(), tex);
+    while let Some(i) = rest.find(START) {
+        let open = i + r"\mathop".len();
+        let Some(end) = group_end(rest, open) else {
+            break;
+        };
+        let body = &rest[open..=end];
+        let brace = (|| {
+            let pic = body.find(r"\pgfpicture")?;
+            let a = body[..pic].find(r"\hbox{$")? + r"\hbox{$".len();
+            let term = &body[a..a + body[a..pic].find("$}")?];
+            let drawn = pic + body[pic..].find(r"\endpgfpicture")?;
+            let h = drawn + body[drawn..].rfind(r"\hbox{")? + r"\hbox".len();
+            let label = &body[h + 1..group_end(body, h)?];
+            Some(format!(r"\underbrace{{{term}}}_{{{label}}}"))
+        })();
+        out += &rest[..i];
+        out += brace.as_deref().unwrap_or(&rest[i..=end]);
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+/// The index of the `}` closing the group that opens at `s[open]` (a `{`).
+fn group_end(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (i, ch) in s[open..].char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// TOML frontmatter, so content.md is self-describing when read on its own.
@@ -517,5 +637,49 @@ mod tests {
             "{out}"
         );
         assert!(out.contains(r#"<img src="x/fig.svg" alt="">"#), "{out}");
+    }
+
+    #[test]
+    fn unescapes_heading_math() {
+        // As Defuddle writes `<h5>Bound for $\mathcal{V}_{a*b}^{[1]} \{x\}$ …</h5>`.
+        let md = "##### Bound for $\\\\mathcal{V}\\_{a\\*b}^{\\[1\\]} \\\\{x\\\\} \\\\\\_$ and $|z|$ \\*x\\*\n\nbody $\\\\a$\n";
+        assert_eq!(
+            unescape_heading_math(md),
+            "##### Bound for $\\mathcal{V}_{a*b}^{[1]} \\{x\\} \\_$ and $|z|$ \\*x\\*\n\nbody $\\\\a$\n"
+        );
+    }
+
+    /// A TikZ brace under a term (as LaTeXML writes it) becomes `\underbrace`, and the copies
+    /// of the term nested inside the equation go away.
+    #[test]
+    fn arxiv_drawn_braces_become_underbraces() {
+        let stack = |term: &str, label: &str| {
+            format!(
+                r"\mathop{{\vtop{{\hbox to44.2pt{{\hss\hbox{{${term}$}}\hss}}\kern 1.2pt\hbox to44.2pt{{\hbox to44.22pt{{\vbox to2.99pt{{\pgfpicture\makeatletter\hbox{{\lxSVG@begingroup@{{_scopebegin=1}} {{}}{{{{}}}}\lxSVG@drawpath@unclipped{{M 0 0}}{{fill:none}}\hss}}\lxSVG@closescope\endpgfpicture}}}}}}\kern 2.4pt\hbox to44.2pt{{\hss\hbox{{{label}}}\hss}}}}}}"
+            )
+        };
+        let tex = format!(
+            r"{}\;=\;{}",
+            stack("P(X)", r"\text{preference}"),
+            stack(
+                r"{\color[rgb]{0,0,1}\mathcal{A}}(X)",
+                r"\text{\emph{rubrics}}"
+            )
+        );
+        let html = format!(
+            r#"<p>a</p><math alttext="{tex}" display="block"><semantics><mrow><mtext><math alttext="P(X)"><semantics><mi>P</mi><annotation encoding="application/x-tex">P(X)</annotation></semantics></math><svg></svg></mtext></mrow><annotation encoding="application/x-tex">{tex}</annotation></semantics></math><p>b <math alttext="x"><mi>x</mi></math></p>"#
+        );
+        let want = r"\underbrace{P(X)}_{\text{preference}}\;=\;\underbrace{{\color[rgb]{0,0,1}\mathcal{A}}(X)}_{\text{\emph{rubrics}}}";
+        assert_eq!(underbraces(&tex), want);
+        let out = clean_arxiv_html(&html);
+        assert_eq!(
+            out,
+            format!(
+                r#"<p>a</p><math alttext="{want}" display="block"><semantics><mrow></mrow><annotation encoding="application/x-tex">{want}</annotation></semantics></math><p>b <math alttext="x"><mi>x</mi></math></p>"#
+            )
+        );
+        // A drawing in some other form is left alone.
+        let other = r#"<math alttext="a"><annotation encoding="application/x-tex">\hbox{\pgfpicture\endpgfpicture}</annotation></math>"#;
+        assert_eq!(clean_arxiv_html(other), other);
     }
 }
