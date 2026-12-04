@@ -217,6 +217,9 @@ fn run_converter(lib: &Library, plan: &Plan, input: &Path, out: &Path, log: &Pat
     if let Some(b) = &plan.base_url {
         command.env("STACKS_SOURCE_URL", b);
     }
+    // Its own process group, so a timeout stops everything the converter started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .spawn()
         .map_err(|e| err!(Converter, "can't run {program}: {e}"))?;
@@ -227,8 +230,7 @@ fn run_converter(lib: &Library, plan: &Plan, input: &Path, out: &Path, log: &Pat
             break s;
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err(err!(
                 Converter,
                 "timed out after {}s; log: {}",
@@ -248,6 +250,18 @@ fn run_converter(lib: &Library, plan: &Plan, input: &Path, out: &Path, log: &Pat
         ));
     }
     Ok(())
+}
+
+/// Stop a converter and every process it started (scripts often run the real converter as a
+/// child, which `Child::kill` alone would leave running).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Make LaTeXML (arXiv) HTML friendlier to generic HTML→markdown extractors: figures embedded

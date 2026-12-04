@@ -311,6 +311,65 @@ fn failed_conversion_is_reported() {
     );
 }
 
+/// A converter that runs too long is stopped, along with everything it started: a script that
+/// runs the real converter as a child must not leave that child running.
+#[cfg(unix)]
+#[test]
+fn timed_out_conversion_stops_the_converter() {
+    let (dir, lib) = library("[converters]\npdf = [\"converters/hang.sh\"]\ntimeout_secs = 1\n");
+    let hang = lib.join("converters/hang.sh");
+    std::fs::write(
+        &hang,
+        "#!/bin/sh\nsleep 300 &\necho $! > \"$STACKS_LIBRARY/child.pid\"\nwait\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let pdf = dir.path().join("x.pdf");
+    std::fs::write(&pdf, PDF).unwrap();
+    let (code, v) = stacks(
+        &lib,
+        &[
+            "add",
+            pdf.to_str().unwrap(),
+            "--key",
+            "x2020",
+            "--wait",
+            "--timeout",
+            "60",
+        ],
+    );
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["conversion"]["status"], "failed", "{v}");
+    assert!(
+        v["conversion"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out"),
+        "{v}"
+    );
+    let pid = std::fs::read_to_string(lib.join("child.pid")).unwrap();
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let start = std::time::Instant::now();
+    while alive() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !alive(),
+        "the converter's child process {} is still running",
+        pid.trim()
+    );
+}
+
 // Fake HTML converter: emits markdown with an inlined (data: URI) image, as Defuddle does
 // for monolith/SingleFile snapshots.
 const FAKE_HTML_CONVERTER: &str = r#"#!/bin/sh
