@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Bump when the schema changes: the index is then dropped and rebuilt from the folders.
-const VERSION: i32 = 3;
+const VERSION: i32 = 4;
 
 const SCHEMA: &str = r#"
 DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS ids; DROP TABLE IF EXISTS tags;
@@ -148,6 +148,7 @@ impl Index {
         m: &Meta,
         notes: Option<&str>,
         content: Option<&str>,
+        first_figure: Option<String>,
         stamp: &str,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -167,10 +168,7 @@ impl Index {
                 m.stacks.conversion.status.as_str(),
                 m.stacks.needs_review,
                 stamp,
-                m.stacks.cover.clone().or_else(|| {
-                    let first = crate::outline::figures(content?).into_iter().next()?;
-                    Some(first.path)
-                }),
+                m.stacks.cover.clone().or(first_figure),
                 m.stacks.cover.is_some(),
                 m.container_title,
                 m.abstract_.as_deref().map(lede),

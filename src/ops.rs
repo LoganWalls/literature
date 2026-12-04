@@ -77,7 +77,9 @@ pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
             .map(|c| outline::tokens(&c[body_start(c)..])),
         notes_tokens: lib.read(key, NOTES).as_deref().map(outline::tokens),
         outline: content.as_deref().map(outline::outline).unwrap_or_default(),
-        figures: content.as_deref().map(outline::figures).unwrap_or_default(),
+        figures: (content.as_deref())
+            .map(|c| outline::figures(c, &lib.dir(key)))
+            .unwrap_or_default(),
         dir: lib.dir(key),
     })
 }

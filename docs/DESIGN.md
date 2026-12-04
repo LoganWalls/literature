@@ -302,7 +302,8 @@ with its own `Library`; each re-syncs the index from disk at most every 2 s.
   `[web] collections` (default `collection`), nested by `/`.
 - **Cover**: `[stacks] cover`, chosen by an agent (`stacks set <key> cover <path>`; `show`
   lists `figures` with captions; `list --no-cover` finds items without one). Unset falls back to
-  the first figure in `content.md`.
+  the first figure in `content.md`. Images under 200 px on their longest side are publisher
+  badges ("Check for updates", CrossMark, licence icons), not figures, and are skipped.
 - **Search** is FTS5 with the last word as a prefix while typing. Passages are cut around the
   query terms from the abstract, notes and `content.md` and labelled with their section; a
   passage opens the reader at that section.

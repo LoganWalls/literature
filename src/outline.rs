@@ -4,6 +4,7 @@ use crate::util::collapse_ws;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use std::ops::Range;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Section {
@@ -131,8 +132,14 @@ pub struct Figure {
     pub section: Option<String>,
 }
 
-/// Local images in content.md, in document order (each path once).
-pub fn figures(text: &str) -> Vec<Figure> {
+/// Images whose longest side is below this many pixels are publisher badges ("Check for
+/// updates", CrossMark, licence icons) rather than figures. The badges in PDF conversions are
+/// 30-160 px; real figures are larger.
+const MIN_FIGURE_PX: usize = 200;
+
+/// Local images in content.md (an item folder `dir`), in document order (each path once),
+/// skipping badge-sized ones. Images whose size cannot be read are kept.
+pub fn figures(text: &str, dir: &Path) -> Vec<Figure> {
     let sections = outline(text);
     let mut out: Vec<Figure> = Vec::new();
     let caption_line = re!(r"(?i)^[*_>\s]*(fig(ure)?s?\.?|plate|scheme)\s*\d");
@@ -141,6 +148,8 @@ pub fn figures(text: &str) -> Vec<Figure> {
         if path.contains("://")
             || path.starts_with(['/', '#'])
             || out.iter().any(|f| f.path == path)
+            || imagesize::size(dir.join(&path))
+                .is_ok_and(|d| d.width.max(d.height) < MIN_FIGURE_PX)
         {
             continue;
         }
@@ -172,6 +181,26 @@ pub fn figures(text: &str) -> Vec<Figure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PNG header claiming `w` x `h` pixels: enough for the size check.
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    #[test]
+    fn figures_skip_badges() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("images")).unwrap();
+        std::fs::write(dir.path().join("images/badge.png"), png(83, 83)).unwrap();
+        std::fs::write(dir.path().join("images/fig1.png"), png(640, 180)).unwrap();
+        let doc = "# T\n![](images/badge.png)\n\n![](images/missing.png)\n\n![](images/fig1.png)\n";
+        let paths: Vec<String> = figures(doc, dir.path()).into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, ["images/missing.png", "images/fig1.png"]);
+    }
 
     #[test]
     fn nested_sections() {
