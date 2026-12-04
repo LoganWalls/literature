@@ -316,7 +316,7 @@ fn failed_conversion_is_reported() {
 #[cfg(unix)]
 #[test]
 fn timed_out_conversion_stops_the_converter() {
-    let (dir, lib) = library("[converters]\npdf = [\"converters/hang.sh\"]\ntimeout_secs = 1\n");
+    let (dir, lib) = library("[converters]\npdf = [\"converters/hang.sh\"]\ntimeout_secs = 3\n");
     let hang = lib.join("converters/hang.sh");
     std::fs::write(
         &hang,

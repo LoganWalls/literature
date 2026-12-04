@@ -7,6 +7,10 @@ set -euo pipefail
 in="$1"; out="$2"
 # Local processing only; never send usage telemetry.
 export MINERU_TELEMETRY_DISABLED=1
+# Load model weights on one thread. transformers loads them on several threads by
+# default, and with safetensors 0.8.0 on Apple GPUs (MPS) two threads can deadlock,
+# leaving MinerU idle until the converter time limit.
+export HF_DEACTIVATE_ASYNC_LOAD=1
 if [ -n "${STACKS_MINERU:-}" ]; then
   [ -x "$STACKS_MINERU" ] || { echo "STACKS_MINERU=$STACKS_MINERU is not executable" >&2; exit 127; }
   mineru=("$STACKS_MINERU")
