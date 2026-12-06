@@ -364,9 +364,15 @@ fn find_open_access(http: &Http, r: &mut Resolved, doi: &str) {
     }
 }
 
-/// Crossref bibliographic search. Candidates must have their title in `page_text`; among
-/// those, prefer ones whose year and venue also appear there (original over reprint).
-fn crossref_search(http: &Http, query: &str, page_text: &str) -> Result<Option<String>> {
+/// Crossref bibliographic search. Candidates must have their title in `page_text`, and must
+/// be `own_title` (the document's own title, when known); among those, prefer ones whose year
+/// and venue also appear in `page_text` (original over reprint).
+fn crossref_search(
+    http: &Http,
+    query: &str,
+    page_text: &str,
+    own_title: Option<&str>,
+) -> Result<Option<String>> {
     let q: Vec<&str> = query.split_whitespace().take(80).collect();
     let url = reqwest::Url::parse_with_params(
         "https://api.crossref.org/works",
@@ -390,7 +396,9 @@ fn crossref_search(http: &Http, query: &str, page_text: &str) -> Result<Option<S
         .filter_map(|(rank, it)| {
             let first = |k: &str| it.get(k)?.as_array()?.first()?.as_str();
             let doi = it.get("DOI")?.as_str()?;
-            if !title_in_text(first("title")?, page_text) {
+            let title = first("title")?;
+            if !title_in_text(title, page_text) || own_title.is_some_and(|o| !same_title(title, o))
+            {
                 return None;
             }
             let mut score = -(rank as i64);
@@ -965,16 +973,34 @@ fn pdf_text(path: &Path) -> Option<PdfText> {
     Some(t)
 }
 
-/// Does a candidate title plausibly appear in a PDF's first pages?
+/// Does a candidate title plausibly appear in a PDF's first pages? Small differences
+/// (hyphenation, "&" for "and", a footnote mark) are allowed, but the title's words must
+/// show up together: a short title of common words is scattered through almost any paper.
 fn title_in_text(title: &str, text: &str) -> bool {
     let (title, text) = (ident::norm_title(title), ident::norm_title(text));
     if title.is_empty() || text.contains(&title) {
         return !title.is_empty();
     }
     let words: Vec<&str> = title.split(' ').filter(|w| w.len() > 2).collect();
-    let text_words: std::collections::HashSet<&str> = text.split(' ').collect();
-    let hits = words.iter().filter(|w| text_words.contains(*w)).count();
-    words.len() >= 2 && hits as f64 / words.len() as f64 >= 0.85
+    if words.len() < 2 {
+        return false;
+    }
+    let text_words: Vec<&str> = text.split(' ').collect();
+    let span = title.split(' ').count() * 3 / 2 + 2;
+    text_words.windows(span.min(text_words.len())).any(|near| {
+        let hits = words.iter().filter(|w| near.contains(w)).count();
+        hits * 100 >= words.len() * 85
+    })
+}
+
+/// Whether two titles name the same work, allowing one to leave out a subtitle. The shorter
+/// one needs three words or more unless they are equal, so a generic title such as
+/// "Artificial intelligence" doesn't match every longer title that contains it.
+fn same_title(a: &str, b: &str) -> bool {
+    let (a, b) = (ident::norm_title(a), ident::norm_title(b));
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !short.is_empty()
+        && (short == long || (short.split(' ').count() >= 3 && title_in_text(&short, &long)))
 }
 
 /// Whether a PDF's first pages show `title`. None when that can't be told: poppler is missing,
@@ -1074,11 +1100,15 @@ fn identify(
     }
     let head = t.first_page.split_whitespace().take(60);
     let head = head.collect::<Vec<_>>().join(" ");
-    let query = match t.title.as_deref().filter(|t| plausible_title(t)) {
+    let info_title = t.title.as_deref().filter(|t| plausible_title(t));
+    let query = match info_title {
         Some(title) => format!("{title} {head}"),
         None => head,
     };
-    let d = crossref_search(http, &query, &t.first_pages).ok()??;
+    // The Title field is the paper's own title when the text shows it too (templates leave
+    // stale titles behind, which the text doesn't show). A search result must then be it.
+    let own_title = info_title.filter(|x| shows(x));
+    let d = crossref_search(http, &query, &t.first_pages, own_title).ok()??;
     let meta = meta_for_doi(http, &d).ok()?;
     notes.push(format!("matched by Crossref title search: doi:{d}"));
     Some(Resolved {
@@ -1251,6 +1281,35 @@ mod tests {
             "Something else entirely here",
             "Advances in prospect theory"
         ));
+        // Close to the title, with a word changed: still a match.
+        assert!(title_in_text(
+            "Judgment and Decision Making Under Uncertainty in Markets",
+            "Preprint\nJUDGMENT & DECISION MAKING UNDER\nUNCERTAINTY IN MARKETS*\nA. Author"
+        ));
+        // Every word of a book chapter's title appears in this paper, but never together: a
+        // Crossref search once matched the two this way.
+        let paper = "Intelligence as a Resource: How exactly should we think about artificial \
+            intelligence? A. Author. Abstract. We revisit older ideas and show how much they \
+            depend on assumptions about what artificial intelligence actually is.";
+        assert!(!title_in_text(
+            "What should we do about artificial intelligence?",
+            paper
+        ));
+        assert!(title_in_text("Intelligence as a Resource", paper));
+    }
+
+    #[test]
+    fn same_titles() {
+        let full = "Intelligence as a Resource: How exactly should we think about artificial \
+            intelligence?";
+        assert!(same_title("Intelligence as a resource", full));
+        assert!(same_title(full, full));
+        assert!(same_title("Deep learning", "Deep Learning"));
+        assert!(!same_title(
+            "What should we do about artificial intelligence?",
+            full
+        ));
+        assert!(!same_title("Artificial intelligence", full));
     }
 
     #[test]

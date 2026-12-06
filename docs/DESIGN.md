@@ -107,8 +107,11 @@ address), an ISBN (10 or 13 digits, check digit verified), any other URL, or a l
 file.
 
 1. **Identify.** A local PDF: look for a DOI or arXiv id in its first pages (poppler's
-   `pdftotext`/`pdfinfo`); otherwise guess from the PDF's metadata or file name and set
-   `needs_review = true`.
+   `pdftotext`/`pdfinfo`), else search Crossref with its first page; otherwise guess from the
+   PDF's metadata or file name and set `needs_review = true`. A found identifier or search
+   result only counts when its title shows in the first pages, with its words together (a
+   short title of common words is scattered through almost any paper). A search result must
+   also be the PDF's own Title field, when the text shows that title too.
 2. **Metadata.** DOI → Crossref (Semantic Scholar as fallback). arXiv → the arXiv API (plus the
    published DOI if there is one). PubMed id → NCBI's efetch; a record with a DOI then takes
    the DOI path, and its `PMID`/`PMCID` are kept. ISBN → the Library of Congress catalogue
