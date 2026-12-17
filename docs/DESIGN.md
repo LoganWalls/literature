@@ -313,6 +313,10 @@ with its own `Library`; each re-syncs the index from disk at most every 2 s.
   lists `figures` with captions; `list --no-cover` finds items without one). Unset falls back to
   the first figure in `content.md`. Images under 200 px on their longest side are publisher
   badges ("Check for updates", CrossMark, licence icons), not figures, and are skipped.
+- **Figures**: the details sheet shows every figure from `show`'s `figures`, starting at the
+  cover, with its caption and section; arrows, arrow keys or the thumbnails step through them,
+  and "Show in paper" opens the reader at that image (`#/read/<key>?f=<path>`). The sheet
+  shows captions whole; `stacks show` cuts them at 400 bytes, with `…`.
 - **Search** is FTS5 with the last word as a prefix while typing. Passages are cut around the
   query terms from the abstract, notes and `content.md` and labelled with their section; a
   passage opens the reader at that section.

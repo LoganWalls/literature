@@ -162,7 +162,7 @@ pub fn figures(text: &str, dir: &Path) -> Vec<Figure> {
         let alt = m[1].trim();
         let caption = after
             .or((alt.split_whitespace().count() > 2).then_some(alt))
-            .map(|c| crate::util::head(c.trim_matches(['*', '_', '>', ' ']), 400).to_string());
+            .map(|c| c.trim_matches(['*', '_', '>', ' ']).to_string());
         let section = sections
             .iter()
             .rev()

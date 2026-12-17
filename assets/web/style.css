@@ -16,7 +16,7 @@
     --warn: #E2B866;
   }
   /* Figures keep their own (usually white) background; take the glare off. */
-  .fig img, .reader img { filter: brightness(.92); }
+  .fig img, .d-thumb img, .reader img { filter: brightness(.92); }
 }
 
 * { box-sizing: border-box; }
@@ -111,7 +111,21 @@ body.open #scrim { opacity: 1; pointer-events: auto; }
 .close:hover { color: var(--ink); border-color: var(--soft); }
 .close svg { width: 14px; height: 14px; }
 .d-fig { margin: 0; background: var(--bg); padding: 48px 28px 12px; clear: both; }
-.d-fig figcaption { font-size: 13.5px; color: var(--soft); padding: 10px 0 4px; }
+.d-fig figcaption { font-size: 13.5px; color: var(--soft); padding: 6px 0 4px; }
+.d-fig a.fig:hover { border-color: var(--line2); }
+.d-fig-bar { display: flex; align-items: center; gap: 10px; min-height: 30px; margin-top: 8px; font-size: 13px; color: var(--soft); }
+.d-fig-bar .grow { flex: 1; }
+#d-fig-n { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 500; }
+#d-fig-sec { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#d-fig-go { color: var(--accent); font-weight: 500; white-space: nowrap; }
+#d-fig-go:hover { text-decoration: underline; }
+.d-step { flex: none; width: 30px; height: 30px; padding: 0 0 2px; border: 1px solid var(--line2); border-radius: 8px; background: var(--plate); font-size: 18px; line-height: 1; }
+.d-step:hover { border-color: var(--soft); }
+.d-thumbs { display: flex; gap: 8px; overflow-x: auto; padding: 8px 2px 4px; margin: 0 -2px; scrollbar-width: thin; }
+.d-thumb { flex: none; position: relative; width: 72px; aspect-ratio: 16 / 10; padding: 0; overflow: hidden; background: var(--fig); border: 1px solid var(--line); border-radius: 6px; }
+.d-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; padding: 5%; }
+.d-thumb:hover { border-color: var(--line2); }
+.d-thumb[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .d-nofig { clear: both; height: 40px; }
 .d-head, .d-controls, .d-sec, .d-note { padding: 0 28px; }
 .d-title { font-weight: 600; font-size: 26px; line-height: 1.2; letter-spacing: -.01em; margin: 22px 0 8px; overflow-wrap: anywhere; }
@@ -182,6 +196,8 @@ code { font: 14px var(--mono); }
 .reader p { margin: 0 0 .95em; }
 .reader a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
 .reader img { display: block; max-width: 100%; max-height: min(540px, 80vh); width: auto; height: auto; margin: 2.1em 0; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.reader img { scroll-margin: 90px 0; transition: border-color .3s, box-shadow .3s; }
+.reader img.aimed { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
 .reader blockquote { margin: 1.3em 0; padding-left: 1em; border-left: 3px solid var(--line2); color: var(--soft); }
 .reader blockquote > :last-child { margin-bottom: 0; }
 .reader pre { overflow-x: auto; background: var(--tint); border-radius: 8px; padding: 12px 14px; margin: 1.3em 0; font-size: 13.5px; line-height: 1.5; width: fit-content; min-width: min(100%, 31em); }

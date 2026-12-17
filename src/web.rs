@@ -726,9 +726,13 @@ fn excerpt(text: &str, from: usize, at: usize, len: usize) -> String {
 // ---------------------------------------------------------------------------------------------
 // Items
 
-/// The item's details as `stacks show` gives them, plus its notes (as written and as HTML).
+/// The item's details as `stacks show` gives them, but with whole figure captions, plus its
+/// notes (as written and as HTML).
 fn detail(lib: &Library, key: &str) -> Result<Json> {
     let mut v = json!(ops::show(lib, key)?);
+    if let Some(c) = lib.read(key, CONTENT) {
+        v["figures"] = json!(outline::figures(&c, &lib.dir(key)));
+    }
     let notes = lib.read(key, NOTES).unwrap_or_default();
     v["notes_html"] = render(&notes, key, false).into();
     v["notes"] = notes.into();

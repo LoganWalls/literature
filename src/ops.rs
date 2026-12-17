@@ -79,9 +79,28 @@ pub fn show(lib: &Library, key: &str) -> Result<ItemView> {
         outline: content.as_deref().map(outline::outline).unwrap_or_default(),
         figures: (content.as_deref())
             .map(|c| outline::figures(c, &lib.dir(key)))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| Figure {
+                caption: f.caption.map(|c| short_caption(&c)),
+                ..f
+            })
+            .collect(),
         dir: lib.dir(key),
     })
+}
+
+/// `show` cuts captions to this many bytes, so its output stays short for agents; the web
+/// page shows them whole.
+const CAPTION_BYTES: usize = 400;
+
+fn short_caption(c: &str) -> String {
+    let cut = crate::util::head(c, CAPTION_BYTES);
+    if cut.len() < c.len() {
+        format!("{}…", cut.trim_end())
+    } else {
+        cut.into()
+    }
 }
 
 /// What part of content.md to read. Section selectors combine; `lines` stands alone.

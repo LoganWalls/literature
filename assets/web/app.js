@@ -1,6 +1,6 @@
 // stacks web UI. No build step: plain DOM against the JSON API in src/web.rs.
 // Routes live in the hash: #/ (home), #/?q=... (search), #/read/<key>?s=<section>&hl=<terms>
-// (reader); &item=<key> on any of them opens the detail sheet, and &ref=<id> in the reader opens
+// (reader; f=<image path> instead of s scrolls to that figure); &item=<key> on any of them opens the detail sheet, and &ref=<id> in the reader opens
 // it for the reference list entry with that id.
 'use strict';
 
@@ -26,11 +26,11 @@ function route() {
   const [path, qs = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const p = new URLSearchParams(qs);
   const read = path.startsWith('read/') ? decodeURIComponent(path.slice(5)) : null;
-  return { read, q: p.get('q') || '', item: p.get('item'), ref: read && p.get('ref'), s: p.get('s'), hl: p.get('hl') };
+  return { read, q: p.get('q') || '', item: p.get('item'), ref: read && p.get('ref'), s: p.get('s'), hl: p.get('hl'), f: read && p.get('f') };
 }
 function href(r) {
   const p = new URLSearchParams();
-  for (const k of ['q', 'item', 'ref', 's', 'hl']) if (r[k]) p.set(k, r[k]);
+  for (const k of ['q', 'item', 'ref', 's', 'hl', 'f']) if (r[k]) p.set(k, r[k]);
   const qs = p.toString();
   return '#/' + (r.read ? 'read/' + encodeURIComponent(r.read) : '') + (qs ? '?' + qs : '');
 }
@@ -46,6 +46,7 @@ let home = null;        // last /api/home response (also the tag list for sugges
 let shown = null;       // what #main shows: 'home', 'q:<query>' or 'read:<key>'
 let seq = 0;            // drops responses that arrive after a newer request
 let sheetKey = null, sheetSeq = 0, detail = null;
+let figs = [], figAt = 0, figKey = null; // the sheet item's figures, the one shown, and whose they are
 let aimedAt = null;      // the reader position last scrolled to, so other route changes keep the place
 let pushedSheet = false; // the sheet was opened by a navigation we can go back from
 let lastList = '';      // the search to return to from the reader
@@ -201,8 +202,13 @@ function drawDetail(d) {
   const c = d.csl, venue = c['container-title'];
   const cite = [venue, c.volume && (c.issue ? `${c.volume}(${c.issue})` : c.volume), c.page, d.year].filter(Boolean).join(', ');
   const date = c.issued?.['date-parts']?.[0]?.map((n, i) => (i ? String(n).padStart(2, '0') : n)).join('-');
-  // The chosen cover, else the first figure.
-  const cover = d.cover ? d.figures.find((f) => f.path === d.cover) || { path: d.cover } : d.figures[0];
+  // The item's figures, starting at the chosen cover (else the first figure). A redraw of the
+  // same item (after an edit) keeps the figure being looked at.
+  const first = figKey !== d.key;
+  figKey = d.key;
+  figs = d.cover && !d.figures.some((f) => f.path === d.cover) ? [{ path: d.cover, extra: true }, ...d.figures] : d.figures;
+  if (first || figAt >= figs.length) figAt = Math.max(0, figs.findIndex((f) => f.path === d.cover));
+  const many = figs.length > 1;
   const original = d.files.find((f) => f.role === 'primary');
   const row = (k, v) => (v ? `<div><dt>${k}</dt><dd>${v}</dd></div>` : '');
   const link = (url, text) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>`;
@@ -210,7 +216,16 @@ function drawDetail(d) {
   const wait = { pending: 'Waiting to be converted', running: 'Converting now', failed: 'Conversion failed', none: 'No readable text' }[conv] || 'No readable text';
   const tags = d.tags.filter((t) => !t.startsWith('status/'));
   $('#detail').innerHTML = `
-    ${cover ? `<figure class="d-fig"><div class="fig"><img src="${esc(fileUrl(d.key, cover.path))}" alt=""></div>${cover.caption ? `<figcaption>${esc(cover.caption)}</figcaption>` : ''}</figure>` : '<div class="d-nofig"></div>'}
+    ${figs.length ? `<figure class="d-fig">
+      <a class="fig" id="d-big" target="_blank" rel="noopener" title="Open the image on its own"><img alt=""></a>
+      <div class="d-fig-bar">
+        ${many ? `<span id="d-fig-n"></span>` : ''}<span id="d-fig-sec"></span><span class="grow"></span>
+        <a id="d-fig-go" hidden>Show in paper</a>
+        ${many ? `<button type="button" class="d-step" data-fig="-1" aria-label="Previous figure" title="Previous figure (←)">‹</button><button type="button" class="d-step" data-fig="1" aria-label="Next figure" title="Next figure (→)">›</button>` : ''}
+      </div>
+      ${many ? `<div class="d-thumbs" role="group" aria-label="Figures">${figs.map((f, i) => `<button type="button" class="d-thumb" data-fig-at="${i}" aria-label="Figure ${i + 1} of ${figs.length}"><img src="${esc(fileUrl(d.key, f.path))}" alt="" loading="lazy"></button>`).join('')}</div>` : ''}
+      <figcaption id="d-cap"></figcaption>
+    </figure>` : '<div class="d-nofig"></div>'}
     <header class="d-head">
       <h2 class="d-title">${esc(d.title)}</h2>
       <p class="d-authors">${esc(d.authors.join(', '))}</p>
@@ -238,6 +253,34 @@ function drawDetail(d) {
       ${row('Citekey', `<code>${esc(d.key)}</code>`)}${row('Added', esc((d.added || '').slice(0, 10)))}
       ${row('Files', d.files.map((f) => link(fileUrl(d.key, f.path), f.path)).join(', '))}
     </dl></section>`;
+  if (figs.length) showFig(figAt);
+}
+
+// Show figure i (wrapping around) in the sheet's figure area.
+function showFig(i) {
+  if (!detail || !figs.length || !$('#d-big')) return;
+  figAt = (i + figs.length) % figs.length;
+  const f = figs[figAt], url = fileUrl(detail.key, f.path);
+  $('#d-big').href = url;
+  $('#d-big img').src = url;
+  if ($('#d-fig-n')) $('#d-fig-n').textContent = `${figAt + 1} / ${figs.length}`;
+  $('#d-fig-sec').innerHTML = f.section ? headingHtml(f.section) : '';
+  $('#d-cap').innerHTML = f.caption ? headingHtml(f.caption) : '';
+  $('#d-cap').hidden = !f.caption;
+  // Only figures found in the converted text have a place in the reader.
+  const go = $('#d-fig-go');
+  go.hidden = f.extra || detail.content_tokens == null;
+  go.href = href({ read: detail.key, f: f.path });
+  const strip = $('.d-thumbs');
+  strip?.querySelectorAll('.d-thumb').forEach((t) => {
+    const on = +t.dataset.figAt === figAt;
+    t.setAttribute('aria-pressed', on);
+    // Bring the thumbnail into the strip's view without scrolling the sheet.
+    if (on && t.offsetLeft < strip.scrollLeft) strip.scrollLeft = t.offsetLeft - 8;
+    else if (on && t.offsetLeft + t.offsetWidth > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = t.offsetLeft + t.offsetWidth - strip.clientWidth + 8;
+  });
+  typeset($('#d-fig-sec'));
+  typeset($('#d-cap'));
 }
 
 // A reference list entry, cleaned of its label and ids, split into parts when it reads as a citation.
@@ -292,7 +335,9 @@ async function change(action, body) {
 $('#detail').addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (!b || !detail) return;
-  if (b.dataset.status) change('status', { status: b.getAttribute('aria-pressed') === 'true' ? null : b.dataset.status });
+  if (b.dataset.figAt) showFig(+b.dataset.figAt);
+  else if (b.dataset.fig) showFig(figAt + +b.dataset.fig);
+  else if (b.dataset.status) change('status', { status: b.getAttribute('aria-pressed') === 'true' ? null : b.dataset.status });
   else if (b.dataset.untag) change('tags', { remove: [b.dataset.untag] });
   else if (b.classList.contains('d-edit')) {
     b.hidden = true;
@@ -341,7 +386,9 @@ async function showReader(r, mine) {
   place();
   // Typesetting changes line heights, so find the target again afterwards.
   typeset($('.toc'));
-  typeset(art)?.then(() => { if (mine === seq && (r.s || y != null)) place(); });
+  typeset(art)?.then(() => { if (mine === seq && (r.s || r.f || y != null)) place(); });
+  // Images above a requested figure push it down as they load.
+  if (r.f) Promise.all([...art.querySelectorAll('img')].map((i) => i.decode().catch(() => {}))).then(() => { if (mine === seq) place(); });
 }
 
 // Scroll the reader to the requested section, then to the first match in or after it.
@@ -350,13 +397,23 @@ function aim(r, force) {
   const art = $('.reader');
   if (!art) return;
   $('#details').href = withItem(r.read);
-  const at = [r.read, r.s, r.hl].join('|');
+  const at = [r.read, r.s, r.hl, r.f].join('|');
   if (!force && at === aimedAt) return;
   aimedAt = at;
+  const img = r.f && figureIn(art, r.read, r.f);
+  if (img) { img.classList.add('aimed'); img.scrollIntoView({ block: 'center' }); return; }
   const head = r.s && document.getElementById('s' + r.s);
   if (!head) { if (!r.item && !r.ref) scrollTo(0, 0); return; }
   const hit = [...art.querySelectorAll('mark')].find((m) => head.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
   (hit || head).scrollIntoView({ block: hit ? 'center' : 'start' });
+}
+
+// The reader's <img> for an item-relative image path.
+function figureIn(art, key, path) {
+  const want = `/files/${key}/${path.replace(/^\.\//, '')}`;
+  return [...art.querySelectorAll('img')].find((i) => {
+    try { return decodeURIComponent(new URL(i.src).pathname) === want; } catch { return false; }
+  });
 }
 
 function highlight(root, terms) {
@@ -545,6 +602,12 @@ document.addEventListener('keydown', (e) => {
     if (field) document.activeElement.blur(); else closeSheet();
   }
   if (e.key === '/' && !field) { e.preventDefault(); q.focus(); q.select(); }
+  // Arrow keys step through the open item's figures.
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !field && !e.altKey && !e.metaKey && !e.ctrlKey
+    && route().item && detail && figs.length > 1) {
+    e.preventDefault();
+    showFig(figAt + (e.key === 'ArrowLeft' ? -1 : 1));
+  }
 });
 addEventListener('hashchange', render);
 loadHome().catch(() => {}).finally(render);
